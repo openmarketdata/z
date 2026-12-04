@@ -21,20 +21,32 @@ PARENT=$(dirname "$Z")
 rc=0
 
 echo "== upstream heads =="
-while read -r name sha url branch; do
+while read -r name sha url ref; do
     [[ -z "$name" || "$name" == \#* ]] && continue
     dir="$PARENT/$name"
     if [[ ! -d "$dir/.git" ]]; then
         git clone "$url" "$dir"
     else
-        git -C "$dir" fetch origin --quiet
+        git -C "$dir" fetch origin --tags --quiet
     fi
-    new=$(git -C "$dir" rev-parse "origin/$branch")
-    if [[ "$new" == "$sha" ]]; then
-        echo "$name: up to date ($sha)"
+    if [[ "$ref" == tag:* ]]; then
+        # Release-tag tracking: drift = a newer vX.Y.Z release exists.
+        locked="${ref#tag:}"
+        newest=$(git -C "$dir" tag -l 'v*' --sort=-v:refname | head -1)
+        if [[ "$newest" == "$locked" ]]; then
+            echo "$name: up to date (release $locked; synced sha $sha)"
+        else
+            n=$(git -C "$dir" rev-list --count "$sha..$newest^{commit}" 2>/dev/null || echo '?')
+            echo "$name: NEW RELEASE $locked -> $newest (+$n commits past synced sha)"
+        fi
     else
-        n=$(git -C "$dir" rev-list --count "$sha..$new" 2>/dev/null || echo '?')
-        echo "$name: DRIFT $sha -> $new (+$n commits on $branch)"
+        new=$(git -C "$dir" rev-parse "origin/$ref")
+        if [[ "$new" == "$sha" ]]; then
+            echo "$name: up to date ($sha)"
+        else
+            n=$(git -C "$dir" rev-list --count "$sha..$new" 2>/dev/null || echo '?')
+            echo "$name: DRIFT $sha -> $new (+$n commits on $ref)"
+        fi
     fi
 done < heads.lock
 

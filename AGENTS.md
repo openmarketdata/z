@@ -12,9 +12,11 @@ start there; this file holds the deep background it references.
 - `heads.lock` — `<name> <sha> <url> <branch>` per upstream. The peachq line
   is the exact commit the patch series applies onto (git am, no fuzz). The
   rayforce line records the upstream HEAD whose progress the sync patches
-  carry — advanced only by a manual sync wave (below). rayforce's branch is
-  `dev` (it has no main). check.sh maintains pristine sibling clones
-  ../peachq and ../rayforce (fetch only, never committed to).
+  carry — advanced only by a manual sync wave (below). rayforce is tracked
+  by release tags (`tag:v3.5.0`): releases are tagged on master, dev is
+  development churn; check.sh flags only a NEW RELEASE. check.sh maintains
+  pristine sibling clones ../peachq and ../rayforce (fetch only, never
+  committed to).
 - `patches/0001..0015` — the series. 0001 memory work, 0002–0008 rayforce
   sync waves, 0009–0013 RAY_FADV_DONTNEED, 0014 aged/budgeted heap release,
   0015 branding (binary `z`, banner de-branded).

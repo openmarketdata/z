@@ -30,9 +30,11 @@ at the repo root — read it before any non-trivial step.
 
 ## rayforce wave (rayforce moved — manual, judgment required)
 
-check.sh reports rayforce drift but does NOT act on it. A wave means
-grafting upstream rayforce progress into shared `src/` files on the z
-branch of the workdir. Protocol (full mechanics in AGENTS.md):
+rayforce is tracked by RELEASE TAGS (vX.Y.Z on master), not dev churn:
+check.sh reports a NEW RELEASE when a tag newer than the locked one
+exists, and does NOT act on it. A wave means grafting that release's
+progress into shared `src/` files on the z branch of the workdir —
+use `<tag>^{commit}` as "theirs". Protocol (full mechanics in AGENTS.md):
 
 1. Work in the workdir on branch `z` (all patches applied).
 2. Per shared file: base = rayforce commit whose blob minimally diffs the
@@ -45,12 +47,17 @@ branch of the workdir. Protocol (full mechanics in AGENTS.md):
 6. HAZARD: merged headers that compile but drop decls/struct fields the
    z side still uses — diff symbol sets after every header merge.
 7. Commit the wave on z, `RESUME=1 ./update.sh` to fold it into patches/,
-   hand-edit the rayforce line in heads.lock to the new sha, commit.
+   hand-edit the rayforce line in heads.lock — new synced sha AND the new
+   `tag:vX.Y.Z` ref — then commit.
 
 ## Invariants (do not break)
 
-- heads.lock format: `<name> <sha> <url> <branch>` — rayforce branch is
-  `dev` (it has no main). The peachq sha is the exact `git am` base.
+- heads.lock format: `<name> <sha> <url> <ref>` where ref is a branch
+  name (peachq: main) or `tag:vX.Y.Z` (rayforce: releases are tagged on
+  master; dev is churn we deliberately ignore). The peachq sha is the
+  exact `git am` base; the rayforce sha is the exact synced commit (it
+  may sit a few dev commits past the tag — the tag is the release it
+  corresponds to).
 - patches/ must always apply clean on the locked peachq sha — that is the
   contract apply.sh relies on. update.sh re-exports from scratch, so
   never hand-edit a patch file; fix in the workdir and re-export.
