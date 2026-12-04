@@ -1,0 +1,42 @@
+From 209e145de4e594f1968e6537697d19285232d964 Mon Sep 17 00:00:00 2001
+From: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 17:40:37 -0500
+Subject: [PATCH] brand: output binary is z; REPL banner drops peachq.org
+
+Q_TARGET=z (make clean still removes legacy q.exe) and the tty banner
+prints 'z MAJOR.MINOR DATE' with no URL. Everything else (\l pq stdlib,
+.pq namespaces) is functional naming, left as is.
+---
+ Makefile               | 2 +-
+ src/qlang/repl/qmain.c | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index 7333fb4d..8e504e59 100644
+--- a/Makefile
++++ b/Makefile
+@@ -111,7 +111,7 @@ $(BUILD_DIR)/src/qlang/repl/q_highlight.o $(BUILD_DIR)/src/qlang/repl/q_highligh
+     $(GEN_DIR)/qlang/hl_names_gen.h
+ 
+ STD      = c17
+-Q_TARGET = q
++Q_TARGET = z
+ 
+ # Single source of truth: the VERSION file. Override: make RAY_VERSION=X.Y.Z
+ RAY_VERSION  ?= $(shell cat VERSION 2>/dev/null || echo 0.41)
+diff --git a/src/qlang/repl/qmain.c b/src/qlang/repl/qmain.c
+index 455d54b6..eca701ab 100644
+--- a/src/qlang/repl/qmain.c
++++ b/src/qlang/repl/qmain.c
+@@ -528,7 +528,7 @@ int main(int argc, char** argv) {
+ #else
+         const char* build = "";
+ #endif
+-        printf("peachq %d.%d %s https://peachq.org/\n",
++        printf("z %d.%d %s\n",
+                RAY_VERSION_MAJOR, RAY_VERSION_MINOR, build);
+         /* `\?` works in classic too (help is on the always-on bootstrap now), but
+          * classic is the kdb-clean env and the qscript runner forces it for
+-- 
+2.43.0
+

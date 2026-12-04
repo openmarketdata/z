@@ -1,0 +1,220 @@
+From 22024adef5552c6976e412fbb7f84d954c7b7c54 Mon Sep 17 00:00:00 2001
+From: openmarketdata <openmarketdata@gmail.com>
+Date: Fri, 4 Dec 2026 17:01:00 -0500
+Subject: [PATCH 14/14] heap: replace eager madvise with upstream aged/budgeted
+ pass-5 model
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The eager MADV_DONTNEED at heap_coalesce (>=2MB blocks, 77e1a85f)
+decommitted pages at free time — prompt, but a per-query temporary freed
+and re-allocated between executions paid madvise + refault every cycle,
+and upstream's aging exists precisely to avoid that churn.
+
+Adopted upstream's model: blk->attrs (dead state on free blocks) counts
+pass-5 visits; a block releases only after surviving RAY_FREE_AGE_
+RELEASE=3 visits. The incremental (heap,order) cursor caps each pass at
+2048 visits / 64 releases — maintenance never becomes an unpredictable
+pause. peachq keeps its stronger guarantee: the caller heap ages even
+during parallel (its freelist is owner-mutated only). heap_release_
+freelist_pages stays unbudgeted for explicit callers and marks released
+blocks; stale attrs (blocks freed before the counter existed) resets.
+
+Verified: 2.3GB freed block holds RSS through gc1-3, releases at gc4.
+
+Generated with [Devin](https://devin.ai)
+
+Co-Authored-By: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+---
+ AGENTS.md      |  22 ++++++-----
+ src/mem/heap.c | 102 ++++++++++++++++++++++++++++++++-----------------
+ 2 files changed, 79 insertions(+), 45 deletions(-)
+
+diff --git a/AGENTS.md b/AGENTS.md
+index c906a9c3..b9113127 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -30,15 +30,19 @@ size), ours = peachq, theirs = upstream HEAD, then `git merge-file`.
+ 
+ No test suite ships in this tree (Makefile.dev is dev-only, not present).
+ 
+-## Upstream's memory-release design (not yet backported)
+-
+-Upstream heap.c (4963 lines vs peachq's 2120) releases freed pages via
+-aged free blocks (`blk->attrs` = GC-pass counter, release after
+-RAY_FREE_AGE_RELEASE=3 visits), budgeted incremental pass-5 sweeps
+-(RAY_P5_VISIT_BUDGET/RELEASE_BUDGET), automatic per-statement GC
+-(repl.c) and event-loop idle decay (epoll/kqueue). peachq instead has
+-eager MADV_DONTNEED in heap_coalesce (>=2MB blocks) + unconditional
+-caller-heap pass 5 — see commit 77e1a85f.
++## Memory-release design: upstream aged/budgeted model (adopted)
++
++heap.c uses upstream's design: `blk->attrs` on free blocks is a pass-5
++age counter (reset on every freelist insert — the byte is dead on free
++blocks), release after RAY_FREE_AGE_RELEASE=3 visits, budgeted
++incremental cursor over (heap, order) slots capped at
++RAY_P5_VISIT_BUDGET=2048 / RAY_P5_RELEASE_BUDGET=64 per pass.
++`heap_release_freelist_pages` (explicit ray_heap_release_pages callers)
++stays unbudgeted and marks attrs=RELEASE+1. Stale attrs > RELEASE+1
++(pre-aging blocks) resets to 0 — peachq-only transition handling.
++GC cadence unchanged: ray_parallel_end + .Q.gc + `\g 1` per-statement.
++(The earlier eager MADV_DONTNEED in heap_coalesce, commit 77e1a85f, was
++REPLACED by this — see git log.)
+ 
+ ## Env flags added by peachq (not upstream)
+ 
+diff --git a/src/mem/heap.c b/src/mem/heap.c
+index 4fda7485..daf46589 100644
+--- a/src/mem/heap.c
++++ b/src/mem/heap.c
+@@ -352,30 +352,14 @@ RAY_INLINE void heap_insert_block(ray_heap_t* h, ray_t* blk, uint8_t order) {
+     head->fl_next = blk;
+     ray_atomic_store(&blk->rc, 0);  /* free marker */
+     blk->order = order;
++    /* Free-block AGE (page-release aging, see GC pass 5).  `attrs` is dead
++     * state while a block is free — every allocation rewrites the header —
++     * so it carries the number of pass-5 visits survived.  Reset on every
++     * insert (fresh free, coalesce, split). */
++    blk->attrs = 0;
+     h->avail |= (1ULL << order);
+ }
+ 
+-/* --------------------------------------------------------------------------
+- * Eager page release for large freed blocks
+- *
+- * Freed blocks sit on freelists with every page they ever touched still
+- * resident — GC pass 5 decommits them eventually, but deferred GC is the
+- * default (\g 0), so a large free holds its RSS indefinitely.  Release the
+- * interior pages of big coalesced blocks at insert time: the block stays
+- * linked (ray_vm_release_block keeps the first page — the freelist links
+- * live at offset 0-15) while the kernel reclaims the rest.  The 2 MB floor
+- * bounds the cost to one madvise per large free and matches the THP
+- * granularity; smaller blocks stay deferred to ray_heap_gc pass 5.
+- * -------------------------------------------------------------------------- */
+-#define RAY_EAGER_RELEASE_ORDER 21  /* 2 MB */
+-
+-static void heap_release_interior(ray_heap_t* h, ray_t* blk, uint8_t order) {
+-    if (order < RAY_EAGER_RELEASE_ORDER) return;
+-    int pidx = heap_find_pool(h, blk);
+-    if (pidx < 0) return;  /* untracked pool — THP flag unknown, stay safe */
+-    ray_vm_release_block(blk, BSIZEOF(order), h->pools[pidx].hugepage != 0);
+-}
+-
+ RAY_INLINE void heap_split_block(ray_heap_t* h, ray_t* blk,
+                                 uint8_t target_order, uint8_t block_order) {
+     while (block_order > target_order) {
+@@ -419,7 +403,6 @@ static void heap_coalesce(ray_heap_t* h, ray_t* blk,
+             blk = (buddy < blk) ? buddy : blk;
+         }
+         heap_insert_block(h, blk, order);
+-        heap_release_interior(h, blk, order);
+         return;
+     }
+ 
+@@ -440,7 +423,6 @@ static void heap_coalesce(ray_heap_t* h, ray_t* blk,
+     }
+ 
+     heap_insert_block(h, blk, order);
+-    heap_release_interior(h, blk, order);
+ }
+ 
+ /* --------------------------------------------------------------------------
+@@ -1677,6 +1659,15 @@ static void dfd_validate_freelists(void) {
+  * gates the whole walk so heaps with no large free block cost one load.
+  * Only call on a heap whose freelists are quiescent: the owning thread
+  * itself, or any heap while workers are idle. */
++/* Pass-5 page-release aging (upstream model): a block is released only
++ * after surviving RAY_FREE_AGE_RELEASE pass-5 visits on a freelist, so
++ * temporaries freed and re-allocated between maintenance points keep their
++ * pages instead of madvise/refault churn; genuinely idle memory still
++ * returns to the OS after a few passes.  `attrs` == RAY_FREE_AGE_RELEASE+1
++ * marks an already-released block; `attrs` beyond that is stale garbage
++ * from before the counter existed — pass 5 resets it to 0. */
++#define RAY_FREE_AGE_RELEASE  3
++
+ static void heap_release_freelist_pages(ray_heap_t* gh) {
+     uint64_t avail = gh->avail & ~((1ULL << 13) - 1);
+     if (!avail) return;
+@@ -1689,6 +1680,7 @@ static void heap_release_freelist_pages(ray_heap_t* gh) {
+             int rpidx = heap_find_pool(gh, blk);
+             bool hp = (rpidx >= 0) ? (gh->pools[rpidx].hugepage != 0) : false;
+             ray_vm_release_block(blk, bsize, hp);
++            blk->attrs = RAY_FREE_AGE_RELEASE + 1;  /* released */
+             blk = blk->fl_next;
+         }
+     }
+@@ -1890,19 +1882,57 @@ void ray_heap_gc(void) {
+ 
+     }
+ 
+-    /* Pass 5: Release physical pages from free blocks.  The caller's own
+-     * freelists are only ever mutated by this thread — foreign frees queue
+-     * on h->foreign rather than splicing h->freelist — so its release runs
+-     * even while parallel work is in flight.  Other heaps' freelists are
+-     * walked only when workers are idle: pass 2 may have returned blocks
+-     * to worker-owned freelists, and releasing only the caller heap would
+-     * leave those worker pages resident across large query repetitions. */
+-    heap_release_freelist_pages(h);
+-    if (safe) {
+-        for (int hid = 0; hid < RAY_HEAP_REGISTRY_SIZE; hid++) {
+-            ray_heap_t* gh = ray_heap_registry[hid];
+-            if (!gh || gh == h) continue;
+-            heap_release_freelist_pages(gh);
++    /* Pass 5: Release physical pages from free blocks, AGED and BUDGETED
++     * (upstream model).  Use each heap's avail bitmap to skip the walk when
++     * no order >= 13 has any free block.
++     *
++     * The incremental (heap, order) cursor resumes where the previous pass
++     * stopped and is capped by BOTH a block-visit budget and a release
++     * budget — each madvise batch costs cross-core TLB-shootdown IPIs, so
++     * releases are the expensive unit, not visits.  The cursor advances
++     * BEFORE a slot is processed, so a list interrupted mid-walk simply
++     * waits one full cycle instead of being double-aged; it never stores
++     * a block pointer (blocks may be reallocated, split or coalesced
++     * between passes — only (heap, order) is stable).
++     *
++     * The caller's own freelist is only ever mutated by this thread, so it
++     * ages even while parallel work is in flight; other heaps' freelists
++     * are walked only when workers are idle. */
++    #define RAY_P5_VISIT_BUDGET    2048
++    #define RAY_P5_RELEASE_BUDGET  64
++    static int s_p5_hid = 0;
++    static int s_p5_ord = 13;
++    uint64_t large_orders_mask = ~((1ULL << 13) - 1);
++    int64_t p5_visited = 0, p5_released = 0;
++    int p5_slots = RAY_HEAP_REGISTRY_SIZE * (RAY_HEAP_FL_SIZE - 13);
++    for (int step = 0; step < p5_slots; step++) {
++        if (p5_visited >= RAY_P5_VISIT_BUDGET ||
++            p5_released >= RAY_P5_RELEASE_BUDGET) break;
++        int hid = s_p5_hid;
++        int ord = s_p5_ord;
++        if (++s_p5_ord >= RAY_HEAP_FL_SIZE) {
++            s_p5_ord = 13;
++            s_p5_hid = (s_p5_hid + 1) % RAY_HEAP_REGISTRY_SIZE;
++        }
++        ray_heap_t* gh = ray_heap_registry[hid];
++        if (!gh || (!safe && gh != h)) continue;
++        if (!((gh->avail & large_orders_mask) & (1ULL << ord))) continue;
++        ray_fl_head_t* head = &gh->freelist[ord];
++        for (ray_t* blk = head->fl_next; blk != (ray_t*)head;
++             blk = blk->fl_next) {
++            if (p5_visited++ >= RAY_P5_VISIT_BUDGET) break;
++            if (blk->attrs < RAY_FREE_AGE_RELEASE) {
++                blk->attrs++;
++            } else if (blk->attrs == RAY_FREE_AGE_RELEASE) {
++                int rpidx = heap_find_pool(gh, blk);
++                bool hp = (rpidx >= 0) ? (gh->pools[rpidx].hugepage != 0) : false;
++                ray_vm_release_block(blk, BSIZEOF(ord), hp);
++                blk->attrs = RAY_FREE_AGE_RELEASE + 1;  /* released */
++                if (++p5_released >= RAY_P5_RELEASE_BUDGET) break;
++            } else if (blk->attrs > RAY_FREE_AGE_RELEASE + 1) {
++                blk->attrs = 0;  /* stale attrs from before aging existed */
++            }
++            /* attrs == RAY_FREE_AGE_RELEASE + 1: already released, skip */
+         }
+     }
+ }
+-- 
+2.43.0
+

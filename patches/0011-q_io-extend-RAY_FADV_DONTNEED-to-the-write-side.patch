@@ -1,0 +1,98 @@
+From 31ef911670767cc41a02774c9d0450f7d8657597 Mon Sep 17 00:00:00 2001
+From: openmarketdata <openmarketdata@gmail.com>
+Date: Fri, 4 Dec 2026 14:29:49 -0500
+Subject: [PATCH 11/14] q_io: extend RAY_FADV_DONTNEED to the write side
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The flag only dropped read ranges, but a bulk ETL's output is also
+write-once: writeback leaves it all as clean page cache (observed:
+31GB written, ~31GB cached on a dbn ETL run). Now q_io_fwrite and
+q_io_write_fd flush + drop each written span >= 8MB:
+sync_file_range(WAIT_BEFORE|WRITE|WAIT_AFTER) — fadvise cannot evict
+dirty pages — then POSIX_FADV_DONTNEED. Same sequence as upstream's
+write-behind END, amortized per big write instead of a thread.
+Writes < 8MB stay cached (bounded). Verified: mincore 0 resident
+after `set` of a 24MB file; syscalls fire as expected.
+
+Generated with [Devin](https://devin.ai)
+
+Co-Authored-By: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+---
+ src/qlang/io/q_io.c | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/src/qlang/io/q_io.c b/src/qlang/io/q_io.c
+index 990ec2dd..b12060d3 100644
+--- a/src/qlang/io/q_io.c
++++ b/src/qlang/io/q_io.c
+@@ -54,6 +54,9 @@
+ #ifndef O_BINARY
+ #define O_BINARY 0          /* only Windows has a text mode to opt out of */
+ #endif
++
++static int io_fadv_drop(void);
++static void io_fadv_flush_drop(int fd, int64_t off, int64_t len);
+ #ifndef O_NONBLOCK
+ #define O_NONBLOCK 0        /* Windows has no fifo to wait on */
+ #endif
+@@ -247,12 +250,15 @@ void q_io_mkdir_parents(const char* path, size_t n) {
+ 
+ int q_io_fwrite(FILE* fp, const void* bytes, size_t n) {
+     uint8_t buf[65536];
++    long start = io_fadv_drop() ? ftell(fp) : -1;
+     for (size_t off = 0; off < n; ) {
+         size_t c = n - off < sizeof buf ? n - off : sizeof buf;
+         memcpy(buf, (const uint8_t*)bytes + off, c);
+         if (fwrite(buf, 1, c, fp) != c) return -1;
+         off += c;
+     }
++    if (start >= 0 && fflush(fp) == 0)
++        io_fadv_flush_drop(fileno(fp), (int64_t)start, (int64_t)n);
+     return 0;
+ }
+ 
+@@ -315,8 +321,31 @@ static int io_fadv_drop(void) {
+     return v;
+ }
+ 
++/* Written bytes are the same read-once problem in reverse: an ETL's output is
++ * never read back, but writeback leaves it as clean page cache.  Drop each
++ * span >= IO_FADV_WCHUNK once its write returns: a blocking writeback first
++ * (fadvise cannot evict dirty pages), then DONTNEED — upstream's write-behind
++ * END sequence, amortized per big write instead of a thread.  Smaller writes
++ * stay cached; the flag targets bulk, not byte streams.  Linux only. */
++#define IO_FADV_WCHUNK (8LL << 20)
++
++static void io_fadv_flush_drop(int fd, int64_t off, int64_t len) {
++#if defined(POSIX_FADV_DONTNEED) && defined(SYNC_FILE_RANGE_WRITE)
++    if (len >= IO_FADV_WCHUNK && io_fadv_drop()) {
++        (void)sync_file_range(fd, (off64_t)off, (off64_t)len,
++                              SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE |
++                              SYNC_FILE_RANGE_WAIT_AFTER);
++        (void)posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
++    }
++#else
++    (void)fd; (void)off; (void)len;
++#endif
++}
++
+ int q_io_write_fd(int fd, const void* bytes, size_t n) {
+     const char* p = (const char*)bytes;
++    off_t off = io_fadv_drop() ? lseek(fd, 0, SEEK_CUR) : -1;  /* a pipe: ESPIPE, skipped */
++    size_t total = n;
+     while (n) {
+         size_t  c = n < INT_MAX ? n : INT_MAX;
+         ssize_t w = write(fd, p, c);
+@@ -325,6 +354,7 @@ int q_io_write_fd(int fd, const void* bytes, size_t n) {
+         p += w;
+         n -= (size_t)w;
+     }
++    if (off >= 0) io_fadv_flush_drop(fd, (int64_t)off, (int64_t)total);
+     return 0;
+ }
+ 
+-- 
+2.43.0
+

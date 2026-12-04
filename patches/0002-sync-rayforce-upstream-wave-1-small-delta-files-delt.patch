@@ -1,0 +1,1735 @@
+From 6ef8cd8b02f5fb9d37ccf14f273c8beae9f628f4 Mon Sep 17 00:00:00 2001
+From: openmarketdata <openmarketdata@gmail.com>
+Date: Fri, 4 Dec 2026 12:42:53 -0500
+Subject: [PATCH 02/14] =?UTF-8?q?sync:=20rayforce=20upstream=20wave=201=20?=
+ =?UTF-8?q?=E2=80=94=20small-delta=20files=20(delta<=3D60)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+3-way merges (base = per-file best-match upstream commit):
+clean merges of numparse.h, progress.c(reverted), dump.c(reverted),
+linkop.c/h, rowsel.c/h, string.c(reverted), temporal.h, fileio.c/h,
+sym.h, morsel.c, pool.h, platform.h, env.h, hnsw.h; semantic-fork
+regions kept peachq-side (kdb type numbering, live-infinity floats,
+-u/-b IPC model, temporal case macros, mapmark). Reverted to peachq
+where upstream pulls absent subsystems (colbind/colmeta/enccol,
+qstats, timespan, v2 agg internals). Added ray_env_flag and the
+ray_parse_i64/ray_parse_i64_value wrappers.
+
+Generated with [Devin](https://devin.ai)
+
+Co-Authored-By: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+---
+ src/core/numparse.c | 113 +++++++++++++++++--
+ src/core/numparse.h |  22 +++-
+ src/core/platform.c |   9 ++
+ src/core/platform.h |   3 +
+ src/core/pool.h     | 225 +++++++++++++++++++++++++++++++++++--
+ src/core/types.c    |   6 +
+ src/core/types.h    |  93 +++++++++++++++-
+ src/ops/rowsel.c    | 262 +++++++++++++++++++++++++++++++++++++++++---
+ src/ops/rowsel.h    |  35 +++++-
+ src/ops/temporal.h  |  44 ++++++--
+ src/store/fileio.c  | 194 +++++++++++++++++++++++++++++++-
+ src/store/fileio.h  |  71 +++++++++++-
+ src/store/hnsw.h    |  10 ++
+ src/store/serde.h   |  20 +++-
+ src/table/sym.h     |  55 ++++++++++
+ 15 files changed, 1110 insertions(+), 52 deletions(-)
+
+diff --git a/src/core/numparse.c b/src/core/numparse.c
+index 03f69bdf..9e1d70d6 100644
+--- a/src/core/numparse.c
++++ b/src/core/numparse.c
+@@ -21,19 +21,101 @@
+  *   SOFTWARE.
+  */
+ 
++#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
++#define _POSIX_C_SOURCE 200809L     /* newlocale / uselocale */
++#endif
+ #include "core/numparse.h"
++#include "core/platform.h"     /* RAY_OS_WINDOWS */
+ 
+ #include <rayforce.h>
+ 
++#include <float.h>
++#include <locale.h>
+ #include <math.h>
++#include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
++/* ----------------------------------------------------------------------------
++ * Float text in the C locale
++ *
++ * strtod and the printf family read and write the decimal point of the
++ * process's LC_NUMERIC.  The standalone binary never calls setlocale, but a
++ * process that embeds the library may have set a locale whose decimal point
++ * is a comma, and Rayforce's float text is always written with '.'.
++ * ---------------------------------------------------------------------------- */
++
++#if defined(RAY_OS_WINDOWS)
++double ray_strtod_c(const char* s, char** end) {
++    static _locale_t cl;
++    _locale_t l = __atomic_load_n(&cl, __ATOMIC_ACQUIRE);
++    if (!l) {
++        _locale_t n = _create_locale(LC_NUMERIC, "C");
++        _locale_t exp = NULL;
++        if (n && !__atomic_compare_exchange_n(&cl, &exp, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++            _free_locale(n);
++            n = exp;
++        }
++        l = n;
++    }
++    return l ? _strtod_l(s, end, l) : strtod(s, end);
++}
++#else
++double ray_strtod_c(const char* s, char** end) {
++    static locale_t cl;
++    locale_t l = __atomic_load_n(&cl, __ATOMIC_ACQUIRE);
++    if (!l) {
++        locale_t n = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
++        locale_t exp = (locale_t)0;
++        if (n && !__atomic_compare_exchange_n(&cl, &exp, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++            freelocale(n);
++            n = exp;
++        }
++        l = n;
++    }
++    if (!l) return strtod(s, end);
++    locale_t old = uselocale(l);
++    double v = strtod(s, end);
++    uselocale(old);
++    return v;
++}
++#endif
++
++/* Is `c` a byte the printf family writes for a number in the C locale? */
++static inline bool c_num_byte(unsigned char c) {
++    return (c >= '0' && c <= '9') || c == '.' || c == '+' || c == '-' ||
++           ((c | 0x20) >= 'a' && (c | 0x20) <= 'z');   /* e, inf, nan */
++}
++
++int ray_snprintf_c(char* buf, size_t cap, const char* fmt, ...) {
++    va_list ap;
++    va_start(ap, fmt);
++    int k = vsnprintf(buf, cap, fmt, ap);
++    va_end(ap);
++    if (k < 0 || (size_t)k >= cap) return k;
++    /* The only byte run outside the C locale's number alphabet is the
++     * locale's decimal point (one byte, or a multibyte sequence): it
++     * becomes '.'.  No grouping is written without the ' flag. */
++    for (int i = 0; i < k; i++) {
++        if (c_num_byte((unsigned char)buf[i])) continue;
++        int j = i + 1;
++        while (j < k && !c_num_byte((unsigned char)buf[j])) j++;
++        buf[i] = '.';
++        memmove(buf + i + 1, buf + j, (size_t)(k - j) + 1);
++        return k - (j - i - 1);
++    }
++    return k;
++}
++
+ /* ----------------------------------------------------------------------------
+  * SWAR digit detection
+  *
+- * Load 8 bytes as a little-endian u64 and use the standard Lemire trick:
++ * The range check is byte-order independent (every lane is tested the
++ * same way).  The accumulation helpers below normalise the loaded word to
++ * little-endian first, so both are correct on big-endian hosts too.
++ *
++ * Load 8 bytes and use the standard Lemire trick:
+  *   - subtract 0x30 from each byte → if any byte was < '0' the result
+  *     underflows and the high bit of that lane is set
+  *   - add 0x46 (= 0x7F - 0x39) to each byte → if any byte was > '9'
+@@ -71,12 +153,17 @@ bool ray_is_4_digits(const void *p) {
+ uint64_t ray_parse_8_digits(const void *p) {
+     uint64_t chunk;
+     memcpy(&chunk, p, 8);
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++    /* The fold below assumes the memory-low byte lands in the low bits.
++     * Normalise a big-endian load to that layout. */
++    chunk = __builtin_bswap64(chunk);
++#endif
+     chunk -= 0x3030303030303030ULL;                   /* now each byte ∈ 0..9 */
+ 
+     /* Fold pairs of digits into 16-bit words: tens*10 + ones.  The
+      * memory-low byte of each pair holds the tens digit (it printed
+-     * first), so on a little-endian load the tens are at chunk's even
+-     * bytes and the ones are at the odd bytes. */
++     * first), so after the little-endian-normalised load the tens are at
++     * chunk's even bytes and the ones are at the odd bytes. */
+     uint64_t tens  = chunk        & 0x000F000F000F000FULL;
+     uint64_t ones  = (chunk >> 8) & 0x000F000F000F000FULL;
+     uint64_t pairs = tens * 10 + ones;                /* 4 × 16-bit values 0..99 */
+@@ -94,6 +181,9 @@ uint64_t ray_parse_8_digits(const void *p) {
+ uint32_t ray_parse_4_digits(const void *p) {
+     uint32_t chunk;
+     memcpy(&chunk, p, 4);
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++    chunk = __builtin_bswap32(chunk);
++#endif
+     chunk -= 0x30303030U;
+     uint32_t tens  = chunk        & 0x000F000FU;
+     uint32_t ones  = (chunk >> 8) & 0x000F000FU;
+@@ -107,7 +197,9 @@ uint32_t ray_parse_4_digits(const void *p) {
+ 
+ #define IS_DIGIT(c) ((unsigned)((unsigned char)(c) - '0') < 10u)
+ 
+-size_t ray_parse_i64(const char *src, size_t len, int64_t *dst) {
++/* min_ok: the minimum, INT64_MIN, parses as a value (it is the type's
++ * null sentinel, which ray_parse_i64_value refuses) */
++RAY_INLINE size_t parse_i64_impl(const char *src, size_t len, int64_t *dst, bool min_ok) {
+     if (len == 0) return 0;
+ 
+     size_t i = 0;
+@@ -156,7 +248,7 @@ size_t ray_parse_i64(const char *src, size_t len, int64_t *dst) {
+ 
+     /* Fit into int64 with proper handling of INT64_MIN. */
+     if (neg) {
+-        if (result > (uint64_t)INT64_MAX + 1ULL) return 0;
++        if (result > (uint64_t)INT64_MAX + (uint64_t)min_ok) return 0;
+         *dst = (int64_t)(0u - result);                /* avoids signed UB */
+     } else {
+         if (result > (uint64_t)INT64_MAX) return 0;
+@@ -165,6 +257,13 @@ size_t ray_parse_i64(const char *src, size_t len, int64_t *dst) {
+     return i;
+ }
+ 
++size_t ray_parse_i64(const char *src, size_t len, int64_t *dst) {
++    return parse_i64_impl(src, len, dst, true);
++}
++
++size_t ray_parse_i64_value(const char *src, size_t len, int64_t *dst) {
++    return parse_i64_impl(src, len, dst, false);
++}
+ 
+ /* ----------------------------------------------------------------------------
+  * Float parser
+@@ -236,7 +335,7 @@ size_t ray_parse_f64(const char *src, size_t len, double *dst) {
+         return i + 3;
+     }
+     if (i + 3 <= len && icmp3(src + i, 'i', 'n', 'f')) {
+-        *dst = neg ? -__builtin_inf() : __builtin_inf();
++        *dst = NULL_F64;
+         return i + 3;
+     }
+     if (i + 2 <= len && src[i] == '0' && (src[i + 1] == 'w' || src[i + 1] == 'W')) {
+@@ -418,7 +517,7 @@ size_t ray_parse_f64(const char *src, size_t len, double *dst) {
+             memcpy(buf, src, i);
+             buf[i] = '\0';
+             char *endp = NULL;
+-            double v = strtod(buf, &endp);
++            double v = ray_strtod_c(buf, &endp);
+             bool ok = (endp == buf + i);
+             if (buf_block) ray_free(buf_block);
+             if (ok) {
+diff --git a/src/core/numparse.h b/src/core/numparse.h
+index 9dd1e861..e3b86d03 100644
+--- a/src/core/numparse.h
++++ b/src/core/numparse.h
+@@ -53,15 +53,35 @@ extern "C" {
+ #endif
+ 
+ size_t ray_parse_i64(const char *src, size_t len, int64_t  *dst);
++/* ray_parse_i64, but the minimum, INT64_MIN (the I64 null), does not parse */
++size_t ray_parse_i64_value(const char *src, size_t len, int64_t *dst);
+ size_t ray_parse_f64(const char *src, size_t len, double   *dst);
+ size_t ray_parse_u64_hex(const char *src, size_t len, uint64_t *dst);
+ 
++/* ----------------------------------------------------------------------------
++ * Float text independent of the process's LC_NUMERIC.
++ *
++ *   ray_strtod_c   — strtod in the C locale: reads '.' as the decimal point.
++ *   ray_snprintf_c — snprintf whose output is a single number (a %g/%f/%e
++ *                    conversion, optionally signed): the locale's decimal
++ *                    point is written as '.'.  Returns what snprintf returns,
++ *                    less the bytes a multibyte decimal point gave up.
++ * ---------------------------------------------------------------------------- */
++
++double ray_strtod_c(const char *s, char **end);
++int    ray_snprintf_c(char *buf, size_t cap, const char *fmt, ...)
++#if defined(__GNUC__) || defined(__clang__)
++    __attribute__((format(printf, 3, 4)))
++#endif
++    ;
++
+ /* ----------------------------------------------------------------------------
+  * SWAR (SIMD Within A Register) digit primitives.
+  *
+  * Caller must guarantee 8 readable bytes at `p` for the 8-digit forms,
+  * 4 for the 4-digit forms.  All loads are unaligned via memcpy.
+- * Little-endian assumed (x86_64 / aarch64 in normal mode).
++ * Byte-order independent: the accumulation forms normalise the loaded
++ * word to little-endian, so they are correct on big-endian hosts too.
+  * ---------------------------------------------------------------------------- */
+ 
+ bool     ray_is_8_digits   (const void *p);
+diff --git a/src/core/platform.c b/src/core/platform.c
+index ff01a30f..2579c937 100644
+--- a/src/core/platform.c
++++ b/src/core/platform.c
+@@ -513,3 +513,12 @@ void ray_sem_wait(ray_sem_t* s) {
+ void ray_sem_signal(ray_sem_t* s) { (*s)++; }
+ 
+ #endif /* RAY_OS_WASM */
++
++#include <stdlib.h>
++
++/* Whether the on/off switch `name` is set to a value other than the empty
++ * string and "0" (`NAME=` and `NAME=0` turn one off). */
++bool ray_env_flag(const char* name) {
++    const char* v = getenv(name);
++    return v && *v && !(v[0] == '0' && v[1] == '\0');
++}
+diff --git a/src/core/platform.h b/src/core/platform.h
+index 1c5fc7a0..2cc21972 100644
+--- a/src/core/platform.h
++++ b/src/core/platform.h
+@@ -137,6 +137,9 @@ typedef void (*ray_thread_fn)(void* arg);
+ void* ray_vm_alloc(size_t size);
+ void  ray_vm_free(void* ptr, size_t size);
+ void  ray_vm_release(void* ptr, size_t size);
++/* Whether the on/off switch `name` (RAYFORCE_NO_FSYNC, ...) is set to a
++ * value other than the empty string and "0". */
++bool  ray_env_flag(const char* name);
+ /* Release physical pages for a free block.  When hugepage is true, only the
+  * 2MB-aligned interior is released so a partial MADV_DONTNEED does not
+  * shatter the transparent huge page. */
+diff --git a/src/core/pool.h b/src/core/pool.h
+index 48e74fe4..b7258a09 100644
+--- a/src/core/pool.h
++++ b/src/core/pool.h
+@@ -46,6 +46,46 @@ typedef struct {
+     int64_t     end;
+ } ray_pool_task_t;
+ 
++/* Per-worker claim slot of the range+steal scheduler (RAY_POOL_STEAL=1).
++ *
++ * `range` holds the worker's unclaimed tickets as head (low 32 bits) and
++ * tail (high 32 bits) in ONE word, so the owner's head claim and a thief's
++ * tail cut are both a CAS against the whole pair and can never both win the
++ * same ticket.  The halves are absolute ticket numbers mod 2^32 (never
++ * window-relative offsets): a stale CAS that happens to match a later
++ * window's word then takes real, unclaimed tickets of THAT window, with the
++ * right ring slots (slot = low bits of the ticket, task_cap <= 2^16), so the
++ * ABA across windows is benign — the same reasoning that keeps task_claim
++ * monotonic.  The three counters are owner-written statistics (printed at
++ * destroy when RAY_POOL_TRACE is set).  One cache line per worker: the
++ * owner CASes `range` every ticket, thieves touch it only when they steal. */
++typedef struct {
++    _Alignas(64) _Atomic(uint64_t) range;  /* head:32 | tail:32, absolute tickets */
++    uint64_t own;      /* tickets run out of the worker's own share */
++    uint64_t stolen;   /* tickets run that were cut from other workers' tails */
++    uint64_t steals;   /* successful steal operations */
++} ray_pool_slot_t;
++
++/* Scan read-ahead: the mapped columns a query reads, registered for the
++ * dispatches it runs (ray_pool_scan_set).  While a dispatch runs, each
++ * worker keeps the rows just ahead of the ones it reads requested from
++ * storage (see pool.c).  `gate`, when set, is the zone-index verdict of the
++ * query's filter: bit c clear means no row of [c << gate_log2,
++ * (c + 1) << gate_log2) can pass it, so nothing there is requested.
++ * warm[c]: the rows at the start of column c that were resident when it was
++ * registered (the kernel reads them ahead with the header when the column
++ * is opened); their residency says nothing of what a pass reads. */
++#define RAY_POOL_SCAN_MAX 32
++typedef struct {
++    const uint8_t*  base[RAY_POOL_SCAN_MAX];
++    uint32_t        esz[RAY_POOL_SCAN_MAX];
++    int64_t         warm[RAY_POOL_SCAN_MAX];
++    uint32_t        n;
++    int64_t         rows;
++    const uint64_t* gate;
++    uint8_t         gate_log2;
++} ray_pool_scan_t;
++
+ /* Thread pool */
+ struct ray_pool {
+     ray_thread_t*       threads;       /* worker thread handles [n_workers] */
+@@ -54,6 +94,16 @@ struct ray_pool {
+     _Atomic(uint32_t)  n_running;     /* workers admitted now */
+     _Atomic(uint32_t)  shutdown;
+ 
++    /* Heap of each worker thread [n_workers] (a ray_heap_t*), published by
++     * the worker once ray_heap_init has run and cleared before it exits.
++     * The dispatcher reads them at the end of every parallel region to hand
++     * each worker the blocks other threads freed to it (ray_heap_reclaim_
++     * worker).  Only these heaps: a worker parked on the semaphore is the
++     * one thread known to touch nothing of its own until the next dispatch,
++     * which is what makes draining its list from here sound.  NULL until
++     * the worker is up. */
++    _Atomic(void*)*     worker_heaps;
++
+     /* SPMC task ring (single producer = main, multi consumer = workers + main).
+      *
+      * Claiming uses two MONOTONIC 64-bit cursors that are never reset, which
+@@ -70,9 +120,40 @@ struct ray_pool {
+     _Atomic(uint64_t)  task_claim;    /* next ticket to claim (bounded CAS) */
+     _Atomic(uint64_t)  task_limit;    /* published end of current window */
+ 
++    /* Range+steal scheduler (RAY_POOL_STEAL, read once at creation; 1 by
++     * default).  Each window [base, base+n) is split into one contiguous
++     * ticket range per worker (main included), kept in slots[w].range; a
++     * worker claims from its head and, once empty, halves the tail of the
++     * other workers' ranges in a fixed victim order.  task_limit stays the
++     * monotonic high-water mark the window is carved from; task_claim is
++     * advanced with it only as bookkeeping.  `win_state` is odd while the
++     * dispatcher is writing the range words of a window and even once they
++     * are all out — a thief that cut a chunk while the window was still
++     * being published runs it privately instead of installing it in its
++     * own slot, which the dispatcher may be about to overwrite with that
++     * worker's share.  0 = shared cursor, the pre-range behaviour. */
++    uint32_t           steal;
++    uint32_t           trace;         /* RAY_POOL_TRACE: histogram at destroy */
++    ray_pool_slot_t*    slots;         /* [n_workers+1], 64-byte aligned */
++    /* Scan read-ahead of the open dispatch: the registered columns (NULL
++     * when none), set by the dispatcher before the window is published and
++     * cleared once it has drained.  With scan_auto the dispatch covers
++     * exactly their rows, ticket base+i holding rows [i*grain, (i+1)*grain),
++     * and the pool requests ahead itself; otherwise only tasks that report
++     * their position (ray_pool_scan_at) do. */
++    const ray_pool_scan_t* scan;
++    bool               scan_auto;
++    uint64_t           scan_base;     /* first ticket of the window */
++    int64_t            scan_grain;    /* rows per ticket */
++    uint64_t           scan_gen;      /* dispatches so far: resets per-thread state */
++    size_t             scan_bytes;    /* bytes kept requested per column and worker */
++    void*              slots_raw;     /* the allocation behind `slots` */
++    _Atomic(uint64_t)  win_state;     /* 2*windows + (publishing ? 1 : 0) */
++
+     /* Barrier */
+     _Atomic(uint32_t)  pending;       /* decremented by each task completion */
+     ray_sem_t           work_ready;    /* workers sleep here */
++    ray_sem_t           started;       /* a signal from each worker once its heap is up */
+ 
+     /* Query cancellation — set by ray_cancel(), checked per-morsel */
+     _Atomic(uint32_t)  cancelled;
+@@ -81,24 +162,129 @@ struct ray_pool {
+ /* Total workers = n_workers + 1 (main thread is worker 0) */
+ #define ray_pool_total_workers(p) ((p)->n_workers + 1)
+ 
+-/* Maximum number of tasks per ray_pool_dispatch call (ring capacity ceiling).
+- * Workloads that would require more tasks must either fall back to a serial
+- * path or be restructured — the dispatcher clamps n_tasks and re-derives a
+- * non-morsel-aligned grain, which breaks slot math in morsel-sensitive callers
+- * (e.g. exec_pred_to_selection).  Value must stay in sync with MAX_RING_CAP
+- * in pool.c. */
++/* Task-ring capacity ceiling.  A dispatch that needs more tasks than the ring
++ * holds (this ceiling, or a smaller ring that failed to grow) runs them in
++ * further rounds; the per-task ranges are unchanged, so ray_pool_dispatch's
++ * tasks always start on TASK_GRAIN boundaries.  Value must stay in sync with
++ * MAX_RING_CAP in pool.c. */
+ #define RAY_POOL_MAX_TASKS  (1u << 16)
+ 
+-/* Initialize pool with n_workers background threads; 0 = the main thread alone.  Each worker needs its own heap, so
+- * RAY_ERR_LIMIT past the heap registry. */
++/* Initial task-ring capacity (power of 2).  ray_pool_dispatch_n callers that
++ * want their tasks in one round, with no ring growth, cap their task count at
++ * this value — one shared constant instead of a hardcoded 1024 at every site. */
++#define RAY_POOL_INIT_TASKS 1024u
++
++/* True when a data-parallel dispatch is both worthwhile AND safe: a live
++ * pool with background workers (at -c 1 the pool exists with n_workers==0),
++ * at least min_elems elements to amortize task overhead, and NOT already
++ * inside an in-flight dispatch — ray_pool_dispatch/_n are single-producer,
++ * so a nested dispatch from a worker thread would corrupt the task ring
++ * (ray_parallel_flag is raised for the duration of a dispatch). */
++static inline bool ray_pool_par_dispatch_ok(ray_pool_t* p, int64_t n,
++                                            int64_t min_elems) {
++    return p && p->n_workers > 0 && n >= min_elems &&
++           atomic_load_explicit(&ray_parallel_flag, memory_order_relaxed) == 0;
++}
++
++/* Initialize pool with n_workers background threads.
++ * Pass 0 to auto-detect (nproc - 1). */
+ ray_err_t ray_pool_create(ray_pool_t* pool, uint32_t n_workers);
+ 
+ /* Shutdown and free all resources */
+ void ray_pool_free(ray_pool_t* pool);
+ 
++/* ORDER CONTRACT.  The tasks of one window may run in ANY order and on any
++ * worker: concurrently, a later task before an earlier one, and one worker
++ * may run tasks from anywhere in the window (with ranges+stealing a worker
++ * walks its own slice in order and then takes chunks cut from the END of
++ * other workers' slices; with the shared cursor tasks start in index order
++ * but still finish in any order).  Callers may rely only on (a) each task
++ * running at most once, and exactly once unless the dispatch was
++ * cancelled, (b) a task's identity — its [start, end) or index — which is
++ * what results must be placed by, and (c) everything that ran being done
++ * when the dispatch returns.  A cancel (ray_request_interrupt, or the
++ * pool's cancelled flag) makes the dispatch skip every task that has not
++ * started and return normally; a task that has started runs to its end.
++ * A caller whose outputs need every task must check ray_interrupted() and
++ * the pool's cancelled flag after the dispatch before consuming them, and
++ * either give up or run the skipped tasks itself (see
++ * ray_sym_domain_intern_batch in table/domain.c).  Anything that stops
++ * early ("first N", a cutoff, a bound) must be sound whatever the order:
++ * derive it from row positions or values, never from "the tasks before
++ * this one have run" (see ray_fused_take_select in fused_topk.c for the
++ * pattern). */
++
++/* Register the columns the calling thread's next dispatches scan (NULL
++ * clears); returns the previous registration so nested executions can
++ * restore it.  The registration must outlive those dispatches. */
++const ray_pool_scan_t* ray_pool_scan_set(const ray_pool_scan_t* scan);
++const ray_pool_scan_t* ray_pool_scan_get(void);
++
++/* Called by a task about to read rows [r, end) of an `nrows`-row input:
++ * when that input is the registered one, keep the rows just ahead of r
++ * requested.  For dispatch_n tasks that walk row ranges of their own; a
++ * dispatch over exactly the registered rows needs no call (the pool
++ * requests per ticket).  Cheap when nothing is registered. */
++void ray_pool_scan_at(int64_t nrows, int64_t r, int64_t end);
++
++/* ray_pool_scan_at for a task that reads one registered column, its data
++ * at `col` (a gather): only that column is requested, from the first call
++ * on.  No-op when `col` is not registered for the open dispatch. */
++void ray_pool_scan_col_at(const void* col, int64_t nrows, int64_t r, int64_t end);
++
++/* True when read-ahead is on and the calling thread's registration holds
++ * the `nrows`-row column with data at `col`: a dispatch it makes next can
++ * have its tasks report positions in that column (ray_pool_scan_col_at). */
++bool ray_pool_scan_holds(const void* col, int64_t nrows);
++
++/* Read-ahead is on (RAY_SCAN_PREFETCH unset, or a positive number of KiB).
++ * For requests made outside the per-dispatch windows, which honour the same
++ * switch. */
++bool ray_pool_scan_on(void);
++
++/* Ask for [p, p+bytes) of a file mapping (ray_vm_advise_willneed), with the
++ * work of a large range split over the pool's threads when called outside
++ * a dispatch. */
++void ray_pool_want(const void* p, size_t bytes);
++
+ /* Dispatch fn over [0, total_elems) partitioned into morsel-sized tasks.
+- * Blocks until all tasks complete. Main thread participates as worker 0. */
++ * Blocks until all tasks complete. Main thread participates as worker 0.
++ * Contract: every task is one grain, [i*grain, min((i+1)*grain, total))
++ * (TASK_GRAIN, RAY_DISPATCH_MORSELS morsels).  When the tasks outnumber the
++ * ring (above RAY_POOL_MAX_TASKS, or a ring whose growth failed) they run
++ * in further rounds of the same grain (#792), so a caller keeping per-grain
++ * state may still walk its task grain by grain. */
+ void ray_pool_dispatch(ray_pool_t* pool, ray_pool_fn fn, void* ctx, int64_t total_elems);
++/* ray_pool_dispatch at `grain` elements per task (a whole multiple of
++ * RAY_MORSEL_ELEMS), under the same clamp and contract. */
++void ray_pool_dispatch_grain(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
++                             int64_t total_elems, int64_t grain);
++/* The task count and grain a dispatch of total_elems at `grain` takes (the
++ * default grain is RAY_DISPATCH_MORSELS * RAY_MORSEL_ELEMS): rounds keep the
++ * grain, so *eff_grain == grain and *n_tasks is ceil(total / grain); a
++ * ray_pool_dispatch_grain at *eff_grain runs exactly *n_tasks tasks
++ * starting at multiples of *eff_grain: two passes that size per-task state
++ * from this agree. */
++void ray_pool_dispatch_geometry(ray_pool_t* pool, int64_t total_elems, int64_t grain,
++                                uint32_t* n_tasks, int64_t* eff_grain);
++/* Test hook (C tests only): ray_pool_dispatch's ring growth fails (its
++ * realloc returns NULL) and a round holds at most `cap` tasks, so the
++ * further rounds run at test sizes as they do above task_cap * TASK_GRAIN
++ * elements when the realloc fails, or above RAY_POOL_MAX_TASKS tasks; 0 off.
++ * Disarmed by ray_test_hooks_off. */
++void ray_pool_test_ring_fail(uint32_t cap);
++/* Test hook (C tests only): the nth dispatch after arming (ray_pool_dispatch,
++ * ray_pool_dispatch_grain and ray_pool_dispatch_n counted together) finds
++ * the query cancelled before its first round, so every ticket of it on that
++ * pool is skipped and nothing of it runs: a cancel request (the eval flag
++ * and the pool's cancelled flag, as ray_request_interrupt sets them), or the
++ * pool's cancelled flag alone when pool_only (as ray_cancel sets it); nth 0
++ * off, and clears the pool's flag (the eval flag stays: ray_clear_interrupt
++ * clears both).  Disarmed by ray_test_hooks_off (which clears the interrupt).
++ * Compiled only under DEBUG, as the test objects are. */
++#ifdef DEBUG
++void ray_pool_test_cancel_at(uint32_t nth, bool pool_only);
++#endif
+ 
+ /* Dispatch exactly n_tasks tasks, each with range [i, i+1).
+  * Used for partition-parallel workloads where each task is one partition. */
+@@ -106,9 +292,30 @@ void ray_pool_dispatch_n(ray_pool_t* pool, ray_pool_fn fn, void* ctx, uint32_t n
+ 
+ /* Global pool lifecycle (lazy singleton) */
+ ray_pool_t* ray_pool_get(void);
++/* The singleton while it is up, else NULL: never creates it. */
++ray_pool_t* ray_pool_live(void);
++/* Threads of the global pool, main included: its size when it exists, else
++ * the size a default one would get (nothing is created). */
++uint32_t ray_pool_size(void);
+ 
+ /* Public pool init/destroy (moved from rayforce.h) */
+ ray_err_t ray_pool_init(uint32_t n_workers);
++/* Initialize by total execution participants, including the main thread.
++ * Pass 0 to auto-detect. Used by the CLI, where -c is a total-core count. */
++ray_err_t ray_pool_init_total(uint32_t total_workers);
++
++/* The default pool size, main included: one thread per CPU the process may
++ * run on (ray_cpu_set_count), or per CPU of a cgroup CPU quota, rounded up,
++ * when that is smaller (docker --cpus, systemd CPUQuota=). */
++uint32_t ray_pool_default_total(void);
+ void     ray_pool_destroy(void);
+ 
++/* Call fn on the heap of every worker of the live singleton pool; nothing
++ * when no pool is running (this never starts one).  For heap maintenance on
++ * the dispatcher's thread with ray_parallel_flag clear: a parked worker
++ * allocates and frees nothing until the next dispatch, so its heap may be
++ * worked on from there — which holds for no other thread's heap. */
++struct ray_heap;
++void ray_pool_each_worker_heap(void (*fn)(struct ray_heap* h, void* ctx), void* ctx);
++
+ #endif /* RAY_POOL_H */
+diff --git a/src/core/types.c b/src/core/types.c
+index dbed20af..affddf0f 100644
+--- a/src/core/types.c
++++ b/src/core/types.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "core/types.h"
++#include <math.h>
+ 
+ /* Element sizes indexed by type tag (kdb numbering).  Sparse designated
+  * initializers: the kdb 1..19 band has one gap — 3 (kdb's short-of-3, no
+@@ -63,3 +64,8 @@ int  ray_version_major(void)         { return RAY_VERSION_MAJOR; }
+ int  ray_version_minor(void)         { return RAY_VERSION_MINOR; }
+ int  ray_version_patch(void)         { return RAY_VERSION_PATCH; }
+ const char* ray_version_string(void) { return RAY_VERSION_STRING_; }
++
++#ifndef RAYFORCE_GIT_COMMIT
++#define RAYFORCE_GIT_COMMIT "unknown"
++#endif
++const char* ray_git_commit(void)     { return RAYFORCE_GIT_COMMIT; }
+diff --git a/src/core/types.h b/src/core/types.h
+index 21b2ed70..e3e8855e 100644
+--- a/src/core/types.h
++++ b/src/core/types.h
+@@ -32,6 +32,7 @@
+  * Internal .c files can include either rayforce.h directly or types.h.
+  */
+ #include <rayforce.h>
++#include <float.h>
+ 
+ /* Number of types (positive range): must be > max type ID.
+  * Max data type = RAY_STR(21, physical string storage, out-of-band);
+@@ -41,7 +42,95 @@
+ /* Type sizes lookup table (defined in types.c) */
+ extern const uint8_t ray_type_sizes[256];
+ 
+-/* Element size for a given type tag */
+-#define ray_elem_size(t)  (ray_type_sizes[(t)])
++/* Element size for a given type tag.  Cast to uint8_t so a negative (atom)
++ * type tag indexes the upper, zero-filled half of the 256-entry table rather
++ * than reading out of bounds — ray_type_sizes[(int8_t)-1] is an OOB read (UB).
++ * Non-vector/atom tags legitimately have no element size and read back 0, and
++ * this matches the (uint8_t) indexing already used in vec.c. */
++#define ray_elem_size(t)  (ray_type_sizes[(uint8_t)(t)])
++
++static inline int64_t ray_cast_f64_to_i64_null(double v) {
++    if (v != v) return NULL_I64;
++    if (v >= (double)INT64_MAX) return INT64_MAX;
++    if (v <= (double)INT64_MIN) return INT64_MIN + 1;
++    return (int64_t)v;
++}
++
++static inline int32_t ray_cast_f64_to_i32_null(double v) {
++    if (v != v) return NULL_I32;
++    if (v >= (double)INT32_MAX) return INT32_MAX;
++    if (v <= (double)INT32_MIN) return INT32_MIN + 1;
++    return (int32_t)v;
++}
++
++static inline int16_t ray_cast_f64_to_i16_null(double v) {
++    if (v != v) return NULL_I16;
++    if (v >= (double)INT16_MAX) return INT16_MAX;
++    if (v <= (double)INT16_MIN) return INT16_MIN + 1;
++    return (int16_t)v;
++}
++
++/* F32 has no infinities either: a value past FLT_MAX saturates, as the
++ * integer narrowings above do.  NaN (the float null) stays null. */
++static inline float ray_cast_f64_to_f32_null(double v) {
++    if (v != v) return NULL_F32;
++    if (v >= (double)FLT_MAX) return FLT_MAX;
++    if (v <= -(double)FLT_MAX) return -FLT_MAX;
++    return (float)v;
++}
++
++/* A computed F32 result (aggregate extreme, first/last) follows the single-null
++ * float model instead: past FLT_MAX or non-finite is the null, never a
++ * clamped value that is not in the column.  NaN fails the comparison. */
++static inline float ray_f64_to_f32_fin(double v) {
++    return (v <= (double)FLT_MAX && v >= -(double)FLT_MAX) ? (float)v : NULL_F32;
++}
++
++/* Float `%`: the floor modulo a - b*floor(a/b) of finite a and b != 0,
++ * rounded once, so it lies in [0,b) for b > 0 and in (b,0] for b < 0 (a
++ * remainder that would round to b itself is 0).  One rule for the atom
++ * builtin, the vector kernels and the constant folds (#1349).  While the
++ * quotient is below 2^52 (2^23 for F32) the fused a - b*floor(q) is the
++ * remainder exactly: floor(q) is the true floor or, when q rounded up to
++ * an integer, one more, whose remainder is the exact IEEE one, and adding b
++ * back rounds once.  Past that, fmod (exact, but a loop over the exponent
++ * gap: ~9 ns at a quotient of 100, ~80 ns at 1e11) and the sign fix. */
++double ray_fmod_floor_wide(double a, double b);
++float  ray_fmod_floor_wide_f32(float a, float b);
++
++static inline double ray_fmod_floor(double a, double b) {
++#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
++    double q = a / b;
++    if (__builtin_expect(__builtin_fabs(q) < 0x1p52, 1)) {
++        double r = __builtin_fma(-b, __builtin_floor(q), a);
++        if (b > 0 ? r < 0 : r > 0) r += b;
++        return r == b ? 0.0 : r;
++    }
++#endif
++    return ray_fmod_floor_wide(a, b);
++}
++
++static inline float ray_fmod_floor_f32(float a, float b) {
++#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
++    float q = a / b;
++    if (__builtin_expect(__builtin_fabsf(q) < 0x1p23f, 1)) {
++        float r = __builtin_fmaf(-b, __builtin_floorf(q), a);
++        if (b > 0 ? r < 0 : r > 0) r += b;
++        return r == b ? 0.0f : r;
++    }
++#endif
++    return ray_fmod_floor_wide_f32(a, b);
++}
++
++static inline uint8_t ray_cast_f64_to_u8_null(double v) {
++    if (v != v || v <= 0.0) return 0;
++    if (v >= (double)UINT8_MAX) return UINT8_MAX;
++    return (uint8_t)v;
++}
++
++static inline uint8_t ray_cast_f64_to_bool_null(double v) {
++    /* BOOL has no null: every non-zero value, including NaN, is true. */
++    return v != 0.0 ? 1 : 0;
++}
+ 
+ #endif /* RAY_TYPES_H */
+diff --git a/src/ops/rowsel.c b/src/ops/rowsel.c
+index c97343d7..7302712e 100644
+--- a/src/ops/rowsel.c
++++ b/src/ops/rowsel.c
+@@ -33,6 +33,8 @@
+ #include <stdint.h>
+ #include <stdbool.h>
+ #include <string.h>
++#include <stdio.h>
++#include <stdlib.h>
+ 
+ /* ──────────────────────────────────────────────────────────────────
+  * Allocation helpers
+@@ -142,7 +144,7 @@ ray_t* ray_rowsel_from_pred(ray_t* pred) {
+     /* Temporary popcount[seg] buffer.  ray_alloc returns a ray_t*
+      * whose data area is the byte buffer we need. */
+     ray_t* pop_block = ray_alloc((size_t)n_segs * sizeof(uint32_t));
+-    if (!pop_block) return NULL;
++    if (!pop_block) return ray_error("oom", NULL);   /* NULL is every row */
+     uint32_t* popcount = (uint32_t*)ray_data(pop_block);
+ 
+     /* Pass 1 — parallel popcount per segment. */
+@@ -185,7 +187,7 @@ ray_t* ray_rowsel_from_pred(ray_t* pred) {
+     ray_t* block = ray_rowsel_new(nrows, total_pass, idx_count);
+     if (!block) {
+         ray_release(pop_block);
+-        return NULL;
++        return ray_error("oom", NULL);
+     }
+ 
+     /* Fill seg_flags + seg_offsets in a second sequential walk over
+@@ -261,20 +263,33 @@ void rowsel_builder_init(rowsel_builder_t* b, uint32_t n_segs) {
+     b->idx        = (uint16_t*)ray_alloc_raw((size_t)b->idx_cap * sizeof(uint16_t));
+     b->idx_len    = 0;
+     b->total_pass = 0;
+-    /* All three allocs must succeed — raw allocator is fatal-by-contract
+-     * (no recovery path in Rayforce; same as ray_alloc failure callers). */
+-    assert(b->seg_flags && "rowsel_builder_init: OOM on seg_flags");
+-    assert(b->seg_off   && "rowsel_builder_init: OOM on seg_off");
+-    assert(b->idx       && "rowsel_builder_init: OOM on idx");
++    /* An array that failed to allocate marks the builder oom: the emits do
++     * nothing and finish answers NULL, which its callers take as oom (an
++     * assert would compile away under -DNDEBUG, #652). */
++    b->oom = !b->seg_flags || !b->seg_off || !b->idx;
++    if (b->oom) return;
+     /* seg_off[0] is already 0 from ray_calloc_raw; kept explicit for clarity. */
+     b->seg_off[0] = 0;
+ }
+ 
++/* idx[] room for `need` entries; false (the builder oom) when it cannot grow */
++static bool rowsel_builder_reserve(rowsel_builder_t* b, uint32_t need) {
++    if (need <= b->idx_cap) return true;
++    uint32_t newcap = b->idx_cap ? b->idx_cap : 8u;
++    while (newcap < need) newcap *= 2u;
++    uint16_t* grown = (uint16_t*)ray_realloc_raw(b->idx, (size_t)newcap * sizeof(uint16_t));
++    if (!grown) { b->oom = true; return false; }   /* b->idx stays, finish frees it */
++    b->idx = grown;
++    b->idx_cap = newcap;
++    return true;
++}
++
+ void rowsel_emit_segment(rowsel_builder_t* b, uint32_t seg,
+                          const uint8_t* morsel_bool, int64_t n) {
+     /* seg is a BUILDER-LOCAL index — must be in [0, b->n_segs).
+      * Passing a global segment id here would index past the allocated
+      * seg_flags[]/seg_off[] arrays and silently corrupt the heap. */
++    if (b->oom) return;
+     assert(seg < b->n_segs && "rowsel_emit_segment: seg is not builder-local");
+ 
+     /* Mark this segment's start offset into the local idx[]. */
+@@ -294,12 +309,7 @@ void rowsel_emit_segment(rowsel_builder_t* b, uint32_t seg,
+     } else {
+         b->seg_flags[seg] = RAY_SEL_MIX;
+         /* Grow idx[] geometrically to fit this segment's pc indices. */
+-        if (b->idx_len + pc > b->idx_cap) {
+-            uint32_t newcap = b->idx_cap ? b->idx_cap : 8u;
+-            while (newcap < b->idx_len + pc) newcap *= 2u;
+-            b->idx = (uint16_t*)ray_realloc_raw(b->idx, (size_t)newcap * sizeof(uint16_t));
+-            b->idx_cap = newcap;
+-        }
++        if (!rowsel_builder_reserve(b, b->idx_len + pc)) return;
+         for (int64_t i = 0; i < n; i++)
+             if (morsel_bool[i]) b->idx[b->idx_len++] = (uint16_t)i;
+     }
+@@ -307,16 +317,73 @@ void rowsel_emit_segment(rowsel_builder_t* b, uint32_t seg,
+     b->seg_off[seg + 1] = b->idx_len;
+ }
+ 
++void rowsel_emit_uniform(rowsel_builder_t* b, uint32_t seg, uint8_t d, int64_t n) {
++    if (b->oom) return;
++    assert(seg < b->n_segs && "rowsel_emit_uniform: seg is not builder-local");
++    b->seg_off[seg] = b->idx_len;
++    /* rowsel_emit_segment's classification of n equal bools */
++    if (d && n > 0) { b->seg_flags[seg] = RAY_SEL_ALL; b->total_pass += n; }
++    else b->seg_flags[seg] = RAY_SEL_NONE;
++    b->seg_off[seg + 1] = b->idx_len;
++}
++
++void rowsel_emit_runs(rowsel_builder_t* b, uint32_t seg, const uint16_t* ends,
++                      const uint8_t* pass, uint32_t n_runs, int64_t n) {
++    if (b->oom) return;
++    assert(seg < b->n_segs && "rowsel_emit_runs: seg is not builder-local");
++    b->seg_off[seg] = b->idx_len;
++    uint32_t pc = 0, s0 = 0;
++    for (uint32_t r = 0; r < n_runs; r++) {
++        pc += pass[r] ? (uint32_t)ends[r] - s0 : 0;
++        s0 = ends[r];
++    }
++    b->total_pass += pc;
++    /* rowsel_emit_segment's NONE / ALL / MIX classification */
++    if (pc == 0) {
++        b->seg_flags[seg] = RAY_SEL_NONE;
++    } else if ((int64_t)pc == n) {
++        b->seg_flags[seg] = RAY_SEL_ALL;
++    } else {
++        b->seg_flags[seg] = RAY_SEL_MIX;
++        /* room for pc indices plus one 16-index store past them (below) */
++        if (!rowsel_builder_reserve(b, b->idx_len + pc + 16)) return;
++        /* a passing run's indices in fixed 16-index stores: the indices a
++         * store writes past the run are overwritten by the next passing
++         * run's (out advances by the run's length only), and the last
++         * store's tail lies past idx_len, inside the capacity reserved
++         * above, where nothing reads it */
++        typedef uint16_t idx16_t __attribute__((vector_size(32)));
++        const idx16_t iota = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
++        uint16_t* out = b->idx + b->idx_len;
++        s0 = 0;
++        for (uint32_t r = 0; r < n_runs; r++) {
++            const uint32_t e = ends[r];
++            if (pass[r]) {
++                for (uint32_t i = s0; i < e; i += 16) {
++                    const idx16_t v = iota + (uint16_t)i;
++                    memcpy(out + (i - s0), &v, sizeof v);
++                }
++                out += e - s0;
++            }
++            s0 = e;
++        }
++        b->idx_len += pc;
++    }
++    b->seg_off[seg + 1] = b->idx_len;
++}
++
+ ray_t* rowsel_builder_finish(rowsel_builder_t* builders, uint32_t n_workers,
+                              int64_t nrows) {
+     int64_t total_pass = 0;
+     int64_t idx_count  = 0;
++    bool oom = false;
+     for (uint32_t w = 0; w < n_workers; w++) {
+         total_pass += builders[w].total_pass;
+         idx_count  += builders[w].idx_len;
++        oom |= builders[w].oom;
+     }
+ 
+-    ray_t* block = ray_rowsel_new(nrows, total_pass, idx_count);
++    ray_t* block = oom ? NULL : ray_rowsel_new(nrows, total_pass, idx_count);
+     if (block) {
+         uint8_t*  seg_flags   = ray_rowsel_flags(block);
+         uint32_t* seg_offsets = ray_rowsel_offsets(block);
+@@ -487,7 +554,7 @@ ray_t* ray_rowsel_refine(ray_t* existing, ray_t* pred) {
+ 
+     /* Pass 1 — count survivors per segment. */
+     ray_t* pop_block = ray_alloc((size_t)n_segs * sizeof(uint32_t));
+-    if (!pop_block) return NULL;
++    if (!pop_block) return ray_error("oom", NULL);
+     uint32_t* popcount = (uint32_t*)ray_data(pop_block);
+     memset(popcount, 0, (size_t)n_segs * sizeof(uint32_t));
+ 
+@@ -531,7 +598,7 @@ ray_t* ray_rowsel_refine(ray_t* existing, ray_t* pred) {
+     ray_t* block = ray_rowsel_new(nrows, total_pass, idx_count);
+     if (!block) {
+         ray_release(pop_block);
+-        return NULL;
++        return ray_error("oom", NULL);
+     }
+     uint8_t*  seg_flags   = ray_rowsel_flags(block);
+     uint32_t* seg_offsets = ray_rowsel_offsets(block);
+@@ -580,3 +647,166 @@ ray_t* ray_rowsel_refine(ray_t* existing, ray_t* pred) {
+     ray_release(pop_block);
+     return block;
+ }
++
++ray_t* ray_rowsel_intersect(ray_t* a, ray_t* b) {
++    if (!a || !b) return NULL;
++    ray_rowsel_t* am = ray_rowsel_meta(a);
++    ray_rowsel_t* bm = ray_rowsel_meta(b);
++    if (am->nrows != bm->nrows || am->n_segs != bm->n_segs) return NULL;
++
++    uint32_t ns = am->n_segs;
++    const uint8_t* af = ray_rowsel_flags(a);
++    const uint8_t* bf = ray_rowsel_flags(b);
++    const uint32_t* ao = ray_rowsel_offsets(a);
++    const uint32_t* bo = ray_rowsel_offsets(b);
++    const uint16_t* ai = ray_rowsel_idx(a);
++    const uint16_t* bi = ray_rowsel_idx(b);
++    int64_t total = 0;
++    int64_t idx_count = 0;
++
++    /* Count the intersection per segment.  MIX arrays are sorted by every
++     * producer, so MIX∩MIX is a linear two-cursor walk. */
++    for (uint32_t s = 0; s < ns; s++) {
++        int64_t ss = (int64_t)s * RAY_MORSEL_ELEMS;
++        int64_t se = ss + RAY_MORSEL_ELEMS;
++        if (se > am->nrows) se = am->nrows;
++        int64_t seg_len = se - ss;
++        int64_t pc = 0;
++        if (af[s] == RAY_SEL_NONE || bf[s] == RAY_SEL_NONE) {
++            pc = 0;
++        } else if (af[s] == RAY_SEL_ALL && bf[s] == RAY_SEL_ALL) {
++            pc = seg_len;
++        } else if (af[s] == RAY_SEL_ALL) {
++            pc = bo[s + 1] - bo[s];
++        } else if (bf[s] == RAY_SEL_ALL) {
++            pc = ao[s + 1] - ao[s];
++        } else {
++            uint32_t ap = ao[s], ae = ao[s + 1];
++            uint32_t bp = bo[s], be = bo[s + 1];
++            while (ap < ae && bp < be) {
++                uint16_t av = ai[ap], bv = bi[bp];
++                if (av < bv) ap++;
++                else if (bv < av) bp++;
++                else { pc++; ap++; bp++; }
++            }
++        }
++        total += pc;
++        if (pc > 0 && pc != seg_len) idx_count += pc;
++    }
++
++    ray_t* out = ray_rowsel_new(am->nrows, total, idx_count);
++    if (!out) return NULL;
++    uint8_t* of = ray_rowsel_flags(out);
++    uint32_t* oo = ray_rowsel_offsets(out);
++    uint16_t* oi = ray_rowsel_idx(out);
++    uint32_t cum = 0;
++
++    for (uint32_t s = 0; s < ns; s++) {
++        oo[s] = cum;
++        int64_t ss = (int64_t)s * RAY_MORSEL_ELEMS;
++        int64_t se = ss + RAY_MORSEL_ELEMS;
++        if (se > am->nrows) se = am->nrows;
++        int64_t seg_len = se - ss;
++
++        if (af[s] == RAY_SEL_NONE || bf[s] == RAY_SEL_NONE) {
++            of[s] = RAY_SEL_NONE;
++        } else if (af[s] == RAY_SEL_ALL && bf[s] == RAY_SEL_ALL) {
++            of[s] = RAY_SEL_ALL;
++        } else {
++            const uint16_t* src = NULL;
++            uint32_t begin = 0, end = 0;
++            if (af[s] == RAY_SEL_ALL) {
++                src = bi; begin = bo[s]; end = bo[s + 1];
++            } else if (bf[s] == RAY_SEL_ALL) {
++                src = ai; begin = ao[s]; end = ao[s + 1];
++            }
++
++            if (src) {
++                uint32_t pc = end - begin;
++                if ((int64_t)pc == seg_len) {
++                    of[s] = RAY_SEL_ALL;
++                } else {
++                    for (uint32_t p = begin; p < end; p++) oi[cum++] = src[p];
++                    of[s] = pc == 0 ? RAY_SEL_NONE : RAY_SEL_MIX;
++                }
++            } else {
++                uint32_t ap = ao[s], ae = ao[s + 1];
++                uint32_t bp = bo[s], be = bo[s + 1];
++                uint32_t count = 0;
++                uint32_t cp = ap, dp = bp;
++                while (cp < ae && dp < be) {
++                    uint16_t av = ai[cp], bv = bi[dp];
++                    if (av < bv) cp++;
++                    else if (bv < av) dp++;
++                    else { count++; cp++; dp++; }
++                }
++                if ((int64_t)count == seg_len) {
++                    of[s] = RAY_SEL_ALL;
++                    continue;
++                }
++                while (ap < ae && bp < be) {
++                    uint16_t av = ai[ap], bv = bi[bp];
++                    if (av < bv) ap++;
++                    else if (bv < av) bp++;
++                    else { oi[cum++] = av; ap++; bp++; }
++                }
++                of[s] = count == 0 ? RAY_SEL_NONE : RAY_SEL_MIX;
++            }
++        }
++    }
++    oo[ns] = cum;
++    return out;
++}
++
++ray_t* ray_rowsel_head(ray_t* sel, int64_t limit) {
++    if (!sel) return NULL;
++    ray_rowsel_t* m = ray_rowsel_meta(sel);
++    const uint8_t* fl = ray_rowsel_flags(sel);
++    const uint32_t* off = ray_rowsel_offsets(sel);
++    const uint16_t* ix = ray_rowsel_idx(sel);
++    uint32_t ns = m->n_segs;
++    if (limit < 0) limit = 0;
++    if (limit > m->total_pass) limit = m->total_pass;
++
++    /* Segments [0, whole) are kept as they are; cut_n rows of segment
++     * `whole` finish the head. */
++    uint32_t whole = 0;
++    int64_t kept = 0, cut_n = 0, idx_count = 0;
++    for (; whole < ns && kept < limit; whole++) {
++        int64_t ss = (int64_t)whole * RAY_MORSEL_ELEMS;
++        int64_t se = ss + RAY_MORSEL_ELEMS;
++        if (se > m->nrows) se = m->nrows;
++        int64_t pc = fl[whole] == RAY_SEL_NONE ? 0
++                   : fl[whole] == RAY_SEL_ALL  ? se - ss
++                   : (int64_t)(off[whole + 1] - off[whole]);
++        if (kept + pc > limit) { cut_n = limit - kept; idx_count += cut_n; break; }
++        kept += pc;
++        if (fl[whole] == RAY_SEL_MIX) idx_count += pc;
++    }
++
++    ray_t* out = ray_rowsel_new(m->nrows, limit, idx_count);
++    if (!out) return NULL;
++    uint8_t* of = ray_rowsel_flags(out);
++    uint32_t* oo = ray_rowsel_offsets(out);
++    uint16_t* oi = ray_rowsel_idx(out);
++    uint32_t cum = 0;
++    for (uint32_t s = 0; s < ns; s++) {
++        oo[s] = cum;
++        if (s < whole) {
++            of[s] = fl[s];
++            if (fl[s] == RAY_SEL_MIX) {
++                uint32_t pc = off[s + 1] - off[s];
++                memcpy(oi + cum, ix + off[s], pc * sizeof(uint16_t));
++                cum += pc;
++            }
++        } else if (s == whole && cut_n > 0) {
++            of[s] = RAY_SEL_MIX;
++            for (int64_t i = 0; i < cut_n; i++)
++                oi[cum++] = fl[s] == RAY_SEL_ALL ? (uint16_t)i : ix[off[s] + i];
++        } else {
++            of[s] = RAY_SEL_NONE;
++        }
++    }
++    oo[ns] = cum;
++    return out;
++}
+diff --git a/src/ops/rowsel.h b/src/ops/rowsel.h
+index da8713af..5db831c2 100644
+--- a/src/ops/rowsel.h
++++ b/src/ops/rowsel.h
+@@ -150,6 +150,8 @@ void ray_rowsel_release(ray_t* block);
+  *     selection", same as g->selection == NULL).
+  *   - A fresh rowsel block (rc=1) otherwise, including the
+  *     none-pass case (zero-length idx, all flags NONE).
++ *   - An `oom` error when a buffer fails to allocate: never NULL, which
++ *     would keep every row (#1818).
+  *
+  * The build runs in two parallel passes when nrows is large enough
+  * to benefit (>= RAY_PARALLEL_THRESHOLD): pass 1 computes per-segment
+@@ -178,12 +180,24 @@ ray_t* ray_rowsel_to_indices(ray_t* sel);
+  * g->selection.  Walks `existing`'s surviving rows, tests pred at each,
+  * emits a new rowsel containing only the positions that pass both.
+  * Returns NULL if the result is all-pass (impossible here unless
+- * existing was already all-pass), or a fresh block otherwise.
++ * existing was already all-pass), a fresh block otherwise, or an `oom`
++ * error when a buffer fails to allocate.
+  *
+  * Does not consume `existing` — caller is responsible for releasing
+  * the old selection after replacing it. */
+ ray_t* ray_rowsel_refine(ray_t* existing, ray_t* pred);
+ 
++/* Intersect two rowsels over the same source row domain.  Both inputs are
++ * borrowed; the returned rowsel is fresh.  Runs in O(n_segs + mixed ids),
++ * preserving NONE/ALL compression without materializing a bool vector. */
++ray_t* ray_rowsel_intersect(ray_t* a, ray_t* b);
++
++/* The first `limit` rows `sel` keeps (borrowed), as a fresh rowsel over
++ * the same rows: segments before the cut as they are, the cut segment MIX,
++ * NONE after it.  A limit past total_pass keeps every row.  O(n_segs +
++ * limit).  NULL on OOM. */
++ray_t* ray_rowsel_head(ray_t* sel, int64_t limit);
++
+ /* ──────────────────────────────────────────────────────────────────
+  * Streaming builder — per-morsel selection emitter
+  *
+@@ -212,11 +226,15 @@ typedef struct {
+     uint32_t  idx_cap;     /* idx[] capacity in uint16_t entries        */
+     uint32_t  idx_len;     /* idx[] occupancy in uint16_t entries       */
+     int64_t   total_pass;  /* passing rows (ALL + MIX) across segments  */
++    bool      oom;         /* an array failed to allocate: the emits do
++                            * nothing and finish answers NULL           */
+ } rowsel_builder_t;
+ 
+ /* Initialize a builder to cover `n_segs` segments.  Allocates
+  * seg_flags[n_segs], seg_off[n_segs+1], and a geometrically growable
+- * idx[] via the raw allocator.  All counters start at zero. */
++ * idx[] via the raw allocator.  All counters start at zero.  An array
++ * that fails to allocate (here or as idx[] grows) marks the builder oom:
++ * its emits then do nothing, and rowsel_builder_finish answers NULL. */
+ void rowsel_builder_init(rowsel_builder_t* b, uint32_t n_segs);
+ 
+ /* Classify one morsel's `n` bools (n <= RAY_MORSEL_ELEMS) into segment
+@@ -244,12 +262,23 @@ void rowsel_builder_init(rowsel_builder_t* b, uint32_t n_segs);
+ void rowsel_emit_segment(rowsel_builder_t* b, uint32_t seg,
+                          const uint8_t* morsel_bool, int64_t n);
+ 
++/* rowsel_emit_segment of `n` bools all equal to d (0 / 1), never
++ * scanned: NONE or ALL. */
++void rowsel_emit_uniform(rowsel_builder_t* b, uint32_t seg, uint8_t d, int64_t n);
++
++/* rowsel_emit_segment of a morsel given as n_runs runs: run r covers the
++ * rows [ends[r - 1], ends[r]) (ends[-1] = 0, ends[n_runs - 1] = n) and
++ * passes when pass[r] is set.  The segment is byte-identical to emitting
++ * the runs' expanded bools. */
++void rowsel_emit_runs(rowsel_builder_t* b, uint32_t seg, const uint16_t* ends,
++                      const uint8_t* pass, uint32_t n_runs, int64_t n);
++
+ /* Concatenate `n_workers` builders (segment ranges globally ordered by
+  * worker index) into a fresh ray_rowsel_new(nrows, total_pass, idx_count)
+  * block with the standard layout: seg_flags, seg_offsets (prefix sum
+  * into idx[]), idx[].  Byte-identical to ray_rowsel_from_pred over the
+  * same bools.  Frees each builder's scratch arrays before returning.
+- * Returns NULL on OOM.
++ * Returns NULL on OOM, a builder's included.
+  *
+  * INVARIANT: sum(builders[w].n_segs for w in 0..n_workers) must equal
+  * ceil(nrows / RAY_MORSEL_ELEMS).  Violated if a partition over-covers
+diff --git a/src/ops/temporal.h b/src/ops/temporal.h
+index feb1c5f9..47b1034a 100644
+--- a/src/ops/temporal.h
++++ b/src/ops/temporal.h
+@@ -55,17 +55,39 @@ ray_t* ray_temporal_extract(ray_t* input, int field);
+  * dotted walk that has no container-type-dependent dispatch. */
+ int ray_temporal_field_from_sym(int64_t sym_id);
+ 
+-/* Truncate a temporal value/vector to day boundary (`kind == 0`) or to
+- * time-of-day (`kind == 1`, i.e. microseconds within the current day).
+- * Returns a freshly-allocated RAY_TIMESTAMP-typed ray_t* (caller-owned);
+- * nulls in the input propagate to nulls in the output.  `kind` uses
+- * RAY_EXTRACT_DAY (for `.date`) or RAY_EXTRACT_SECOND (for `.time`) so
+- * the set of codes stays consistent with exec_date_trunc.  Returns
+- * ray_error("type", ...) if input isn't a supported temporal type. */
+-ray_t* ray_temporal_truncate(ray_t* input, int kind);
+-
+-/* Dotted-segment sym → truncate kind (see above).  Returns -1 if the
+- * segment isn't one of the truncate-flavoured names (`date` / `time`). */
++/* Truncate a DATE / TIME / TIMESTAMP atom or vector to the start of the
++ * calendar or clock unit that holds it, in the input's own type.  `unit` is
++ * RAY_EXTRACT_YEAR / MONTH / DAY / HOUR / MINUTE / SECOND or RAY_TRUNC_QUARTER
++ * / RAY_TRUNC_WEEK (Monday-based, as `dow` counts).  A DATE takes the
++ * calendar units (year .. day), a TIME the clock units (hour .. second), a
++ * TIMESTAMP either; the other pairings are type errors.  Nulls, and values
++ * whose period starts outside the type's range, truncate to null.  The result
++ * is caller-owned; `input` is borrowed. */
++ray_t* ray_temporal_truncate(ray_t* input, int unit);
++
++/* The result type of truncating `in_type` (RAY_DATE / RAY_TIME /
++ * RAY_TIMESTAMP, unparted) to `unit`, or 0 when the pairing is not allowed. */
++int8_t ray_temporal_trunc_type(int8_t in_type, int unit);
++
++/* A unit name (year, quarter, month, week, day, hour, minute, second) ->
++ * truncation unit code; -1 for any other name. */
++int ray_temporal_unit_from_name(const char* name, size_t len);
++
++/* (trunc 'unit x): see ray_temporal_truncate.  `unit` is a symbol atom. */
++ray_t* ray_trunc_fn(ray_t* unit, ray_t* x);
++
++/* The DATE / TIME (`want` = RAY_DATE / RAY_TIME) of a temporal atom or
++ * vector; see the definition.  `x` is borrowed, the result caller-owned. */
++ray_t* ray_temporal_to(int8_t want, ray_t* x);
++
++/* Dotted-segment sym → RAY_EXTRACT_DATE for `date`, RAY_EXTRACT_TIME for
++ * `time`, -1 for any other segment. */
++int ray_temporal_whole_from_sym(int64_t sym_id);
++
++/* Dotted-segment sym → truncation unit.  Returns -1 if the segment isn't a
++ * unit name other than `minute` (year / quarter / month / week / day / hour /
++ * second; `minute` is the extract segment); `date` and `time` are not
++ * truncations, they answer a DATE and a TIME (see ray_date_clock_fn). */
+ int ray_temporal_trunc_from_sym(int64_t sym_id);
+ 
+ /* Unary builtins: thin wrappers over ray_temporal_extract with the
+diff --git a/src/store/fileio.c b/src/store/fileio.c
+index 7dd5b773..837c9806 100644
+--- a/src/store/fileio.c
++++ b/src/store/fileio.c
+@@ -21,7 +21,19 @@
+  *   SOFTWARE.
+  */
+ 
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
++#define _DARWIN_C_SOURCE
++#endif
+ #include "fileio.h"
++#ifdef __linux__
++#include <sys/utsname.h>
++#include <sys/vfs.h>
++#include <stdio.h>
++#endif
++#include <stdatomic.h>
+ 
+ #include <limits.h>
+ 
+@@ -37,6 +49,23 @@
+ #  define RAY_PATH_MAX 4096
+ #endif
+ 
++#include <stdlib.h>
++#include "core/platform.h"   /* ray_env_flag: RAYFORCE_NO_FSYNC */
++#include <string.h>
++
++/* -1 = not read yet, 0 = flush, 1 = skip.  A benign race: every reader
++ * computes the same value from the same environment. */
++static int g_fsync_disabled = -1;
++
++bool ray_fsync_disabled(void) {
++    int v = __atomic_load_n(&g_fsync_disabled, __ATOMIC_RELAXED);
++    if (v < 0) {
++        v = ray_env_flag("RAYFORCE_NO_FSYNC") ? 1 : 0;
++        __atomic_store_n(&g_fsync_disabled, v, __ATOMIC_RELAXED);
++    }
++    return v == 1;
++}
++
+ #ifdef RAY_OS_WINDOWS
+ 
+ #include <errno.h>
+@@ -86,6 +115,15 @@ ray_err_t ray_file_lock_ex(ray_fd_t fd) {
+     return RAY_OK;
+ }
+ 
++ray_err_t ray_file_trylock_ex(ray_fd_t fd) {
++    if (fd == RAY_FD_INVALID) return RAY_ERR_IO;
++    OVERLAPPED ov = {0};
++    if (!LockFileEx(fd, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
++                    0, MAXDWORD, MAXDWORD, &ov))
++        return RAY_ERR_IO;
++    return RAY_OK;
++}
++
+ ray_err_t ray_file_lock_sh(ray_fd_t fd) {
+     if (fd == RAY_FD_INVALID) return RAY_ERR_IO;
+     OVERLAPPED ov = {0};
+@@ -104,6 +142,7 @@ ray_err_t ray_file_unlock(ray_fd_t fd) {
+ 
+ ray_err_t ray_file_sync(ray_fd_t fd) {
+     if (fd == RAY_FD_INVALID) return RAY_ERR_IO;
++    if (ray_fsync_disabled()) return RAY_OK;
+     if (!FlushFileBuffers(fd)) return RAY_ERR_IO;
+     return RAY_OK;
+ }
+@@ -115,6 +154,12 @@ ray_err_t ray_file_sync_dir(const char* path) {
+     return RAY_OK;
+ }
+ 
++/* FlushFileBuffers is per handle: no one-call equivalent. */
++int ray_file_sync_tree_begin(const char* root) { (void)root; return RAY_SYNC_TREE_NONE; }
++bool ray_file_sync_tree_end(int handle) { return handle == RAY_SYNC_TREE_SKIP; }
++void ray_file_sync_tree_abort(int handle) { (void)handle; }
++void ray_file_sync_tree_force_fallback(bool on) { (void)on; }
++
+ ray_err_t ray_file_rename(const char* old_path, const char* new_path) {
+     if (!old_path || !new_path) return RAY_ERR_IO;
+     /* MOVEFILE_WRITE_THROUGH flushes the rename to disk before returning,
+@@ -125,6 +170,11 @@ ray_err_t ray_file_rename(const char* old_path, const char* new_path) {
+     return RAY_OK;
+ }
+ 
++ray_err_t ray_file_rename_new(const char* old_path, const char* new_path) {
++    if (!old_path || !new_path) return RAY_ERR_IO;
++    return MoveFileExA(old_path,new_path,MOVEFILE_WRITE_THROUGH) ? RAY_OK : RAY_ERR_IO;
++}
++
+ ray_err_t ray_mkdir(const char* path) {
+     if (!path) return RAY_ERR_IO;
+     if (!CreateDirectoryA(path, NULL)) {
+@@ -158,6 +208,11 @@ ray_err_t ray_mkdir_p(const char* path) {
+     return RAY_OK;
+ }
+ 
++ray_fd_t ray_file_open_mem(char* path, size_t cap) {
++    (void)path; (void)cap;
++    return RAY_FD_INVALID;
++}
++
+ #else
+ 
+ /* ===== POSIX implementation ===== */
+@@ -169,6 +224,10 @@ ray_err_t ray_mkdir_p(const char* path) {
+ #include <stdio.h>
+ #include <string.h>
+ #include <errno.h>
++#if defined(RAY_OS_LINUX)
++#include <sys/syscall.h>
++#define RAY_RENAME_NOREPLACE 1u   /* RENAME_NOREPLACE, linux/fs.h */
++#endif
+ 
+ ray_fd_t ray_file_open(const char* path, int flags) {
+     if (!path) return RAY_FD_INVALID;
+@@ -196,6 +255,12 @@ ray_err_t ray_file_lock_ex(ray_fd_t fd) {
+     return RAY_OK;
+ }
+ 
++ray_err_t ray_file_trylock_ex(ray_fd_t fd) {
++    if (fd == RAY_FD_INVALID) return RAY_ERR_IO;
++    if (flock(fd, LOCK_EX | LOCK_NB) != 0) return RAY_ERR_IO;
++    return RAY_OK;
++}
++
+ ray_err_t ray_file_lock_sh(ray_fd_t fd) {
+     if (fd == RAY_FD_INVALID) return RAY_ERR_IO;
+     if (flock(fd, LOCK_SH) != 0) return RAY_ERR_IO;
+@@ -210,7 +275,7 @@ ray_err_t ray_file_unlock(ray_fd_t fd) {
+ 
+ ray_err_t ray_file_sync(ray_fd_t fd) {
+     if (fd == RAY_FD_INVALID) return RAY_ERR_IO;
+-    if (fsync(fd) != 0) return RAY_ERR_IO;
++    if (ray_fsync_fd(fd) != 0) return RAY_ERR_IO;
+     return RAY_OK;
+ }
+ 
+@@ -231,6 +296,7 @@ ray_err_t ray_file_sync_dir(const char* path) {
+     } else {
+         dir[0] = '.'; dir[1] = '\0';  /* current directory */
+     }
++    if (ray_fsync_disabled()) return RAY_OK;
+     int fd = open(dir, O_RDONLY);
+     if (fd < 0) return RAY_ERR_IO;
+     int rc = fsync(fd);
+@@ -238,12 +304,111 @@ ray_err_t ray_file_sync_dir(const char* path) {
+     return (rc == 0) ? RAY_OK : RAY_ERR_IO;
+ }
+ 
++static _Atomic bool sync_tree_forced_fallback = false;
++void ray_file_sync_tree_force_fallback(bool on) {
++    atomic_store_explicit(&sync_tree_forced_fallback,on,memory_order_relaxed);
++}
++#ifdef __linux__
++/* syncfs reports a writeback error only from Linux 5.8; before, it fails for a
++ * bad descriptor alone, and a lost write would go unseen. */
++static bool sync_tree_reports_errors(void) {
++    struct utsname u;
++    int major = 0, minor = 0;
++    if (uname(&u) != 0 || sscanf(u.release,"%d.%d",&major,&minor) != 2) return false;
++    return major > 5 || (major == 5 && minor >= 8);
++}
++/* The local filesystems whose sync_fs writes everything back and reports a failed
++ * write. Any other (FUSE answers 0 without asking its server, NFS, overlay and
++ * network filesystems differ) takes the per-file path, which is always right and
++ * only slower. */
++static bool sync_tree_local_fs(int fd) {
++    struct statfs sf;
++    if (fstatfs(fd,&sf) != 0) return false;
++    switch ((unsigned long)sf.f_type) {
++    case 0xEF53UL:       /* ext2/3/4 */
++    case 0x58465342UL:   /* xfs */
++    case 0x9123683EUL:   /* btrfs */
++    case 0xF2F52010UL:   /* f2fs */
++    case 0x01021994UL:   /* tmpfs */
++        return true;
++    default:
++        return false;
++    }
++}
++#endif
++int ray_file_sync_tree_begin(const char* root) {
++    if (!root) return RAY_SYNC_TREE_NONE;
++    if (atomic_load_explicit(&sync_tree_forced_fallback,memory_order_relaxed)) return RAY_SYNC_TREE_NONE;
++    struct stat st;   /* a missing tree is an error even when fsync is off */
++    if (stat(root,&st) != 0) return RAY_SYNC_TREE_NONE;
++    if (ray_fsync_disabled()) return RAY_SYNC_TREE_SKIP;
++#ifdef __linux__
++    if (!sync_tree_reports_errors()) return RAY_SYNC_TREE_NONE;
++    int fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++    if (fd < 0) return RAY_SYNC_TREE_NONE;
++    if (!sync_tree_local_fs(fd)) { close(fd); return RAY_SYNC_TREE_NONE; }
++    return fd;
++#else
++    return RAY_SYNC_TREE_NONE;
++#endif
++}
++bool ray_file_sync_tree_end(int handle) {
++    if (handle == RAY_SYNC_TREE_SKIP) return true;
++    if (handle < 0) return false;
++#ifdef __linux__
++    int rc = syncfs(handle);
++    close(handle);
++    return rc == 0;
++#else
++    close(handle);
++    return false;
++#endif
++}
++void ray_file_sync_tree_abort(int handle) {
++    if (handle >= 0) close(handle);
++}
++
+ ray_err_t ray_file_rename(const char* old_path, const char* new_path) {
+     if (!old_path || !new_path) return RAY_ERR_IO;
+     if (rename(old_path, new_path) != 0) return RAY_ERR_IO;
+     return RAY_OK;
+ }
+ 
++ray_err_t ray_file_rename_new_emulated(const char* old_path, const char* new_path) {
++    if (!old_path || !new_path) return RAY_ERR_IO;
++    struct stat st;
++    if (lstat(old_path, &st) != 0) return RAY_ERR_IO;
++    if (S_ISDIR(st.st_mode)) {
++        /* mkdir claims the name or fails if anything holds it; rename then
++         * replaces only that empty placeholder, and fails (ENOTEMPTY /
++         * EEXIST) if anything was put into it meanwhile. */
++        if (mkdir(new_path, 0700) != 0) return RAY_ERR_IO;
++        if (rename(old_path, new_path) != 0) { rmdir(new_path); return RAY_ERR_IO; }
++        return RAY_OK;
++    }
++    /* link fails if the name exists; then drop the old name. */
++    if (link(old_path, new_path) != 0) return RAY_ERR_IO;
++    if (unlink(old_path) != 0) { unlink(new_path); return RAY_ERR_IO; }
++    return RAY_OK;
++}
++
++ray_err_t ray_file_rename_new(const char* old_path, const char* new_path) {
++    if (!old_path || !new_path) return RAY_ERR_IO;
++#if defined(RAY_OS_LINUX) && defined(SYS_renameat2)
++    /* Through syscall(): the renameat2 wrapper and RENAME_NOREPLACE came in
++     * glibc 2.28, and the engine links against older glibc (2.17). */
++    if (syscall(SYS_renameat2, AT_FDCWD, old_path, AT_FDCWD, new_path,
++                RAY_RENAME_NOREPLACE) == 0) return RAY_OK;
++    /* EINVAL: this filesystem does not implement RENAME_NOREPLACE (some
++     * network and FUSE filesystems); ENOSYS: kernel older than 3.15. */
++    if (errno != EINVAL && errno != ENOSYS) return RAY_ERR_IO;
++#elif defined(RAY_OS_MACOS)
++    if (renamex_np(old_path,new_path,RENAME_EXCL) == 0) return RAY_OK;
++    if (errno != ENOTSUP) return RAY_ERR_IO;
++#endif
++    return ray_file_rename_new_emulated(old_path, new_path);
++}
++
+ ray_err_t ray_mkdir(const char* path) {
+     if (!path) return RAY_ERR_IO;
+     if (mkdir(path, 0755) != 0 && errno != EEXIST) return RAY_ERR_IO;
+@@ -257,8 +422,10 @@ ray_err_t ray_mkdir_p(const char* path) {
+     if (len >= sizeof(buf)) return RAY_ERR_IO;
+     memcpy(buf, path, len + 1);
+     /* Strip trailing slash so the final mkdir creates `buf` itself. */
++    // cppcheck-suppress arrayIndexOutOfBoundsCond // buf is RAY_PATH_MAX (>=4096) bytes and len < sizeof(buf); cppcheck misjudges the extent when PATH_MAX is unresolved
+     while (len > 1 && buf[len - 1] == '/') buf[--len] = '\0';
+     for (size_t i = 1; i < len; i++) {
++        // cppcheck-suppress arrayIndexOutOfBounds // same FP as above: PATH_MAX unresolved => cppcheck 2.13 guesses buf as size 1; i < len < sizeof(buf)
+         if (buf[i] == '/') {
+             buf[i] = '\0';
+             if (mkdir(buf, 0755) != 0 && errno != EEXIST) return RAY_ERR_IO;
+@@ -269,4 +436,29 @@ ray_err_t ray_mkdir_p(const char* path) {
+     return RAY_OK;
+ }
+ 
++ray_fd_t ray_file_open_mem(char* path, size_t cap) {
++#if defined(RAY_OS_LINUX) && defined(SYS_memfd_create)
++    /* Through syscall(): the memfd_create wrapper came in glibc 2.27.
++     * Not executable, which kernels from 6.3 ask to be said (and may
++     * require); older ones reject the flag. */
++    int fd = (int)syscall(SYS_memfd_create, "rayforce", 1u | 8u /* MFD_CLOEXEC | MFD_NOEXEC_SEAL */);
++    if (fd < 0 && errno == EINVAL) fd = (int)syscall(SYS_memfd_create, "rayforce", 1u /* MFD_CLOEXEC */);
++    if (fd < 0) return RAY_FD_INVALID;
++    /* the callers reopen it by this path (a /proc without it: none) */
++    int n = snprintf(path, cap, "/proc/self/fd/%d", fd);
++    int again = n > 0 && (size_t)n < cap ? open(path, O_RDWR) : -1;
++    if (again < 0) { close(fd); return RAY_FD_INVALID; }
++    close(again);
++    return fd;
++#else
++    (void)path; (void)cap;
++    return RAY_FD_INVALID;
++#endif
++}
++
++int ray_fsync_fd(int fd) {
++    if (ray_fsync_disabled()) return 0;
++    return fsync(fd);
++}
++
+ #endif
+diff --git a/src/store/fileio.h b/src/store/fileio.h
+index 658e5606..bed7d4cc 100644
+--- a/src/store/fileio.h
++++ b/src/store/fileio.h
+@@ -24,10 +24,13 @@
+ #ifndef RAY_FILEIO_H
+ #define RAY_FILEIO_H
+ 
+-#include <rayforce.h>
++#include "core/platform.h"
+ 
+ /* Cross-platform file I/O (locking, sync, atomic rename) */
+ #ifdef RAY_OS_WINDOWS
++  #ifndef WIN32_LEAN_AND_MEAN
++  #define WIN32_LEAN_AND_MEAN   /* keep <dlgs.h>/<winsock.h> macros out */
++  #endif
+   #include <windows.h>
+   typedef HANDLE ray_fd_t;
+   #define RAY_FD_INVALID INVALID_HANDLE_VALUE
+@@ -44,11 +47,77 @@ ray_fd_t  ray_file_open(const char* path, int flags);
+ void     ray_file_close(ray_fd_t fd);
+ ray_err_t ray_file_lock_ex(ray_fd_t fd);
+ ray_err_t ray_file_lock_sh(ray_fd_t fd);
++/* Exclusive lock without waiting: RAY_ERR_IO when another holder has it. */
++ray_err_t ray_file_trylock_ex(ray_fd_t fd);
+ ray_err_t ray_file_unlock(ray_fd_t fd);
+ ray_err_t ray_file_sync(ray_fd_t fd);
++/* True when RAYFORCE_NO_FSYNC is set to a non-empty value other than "0":
++ * every durability flush (fsync, directory fsync, msync(MS_SYNC),
++ * FlushFileBuffers) becomes a no-op.  Test-suite knob only -- writes still
++ * happen and are visible to readers, they just are not forced to media.
++ * Read once per process. */
++bool ray_fsync_disabled(void);
++#ifndef RAY_OS_WINDOWS
++/* fsync(fd) unless ray_fsync_disabled(); returns fsync's result (0 = ok). */
++int  ray_fsync_fd(int fd);
++#endif
+ ray_err_t ray_file_sync_dir(const char* path);
++/* Flush everything written under a tree with one call, where the host can: the
++ * whole filesystem holding it (Linux syncfs), on a local filesystem whose syncfs
++ * reports a failed write (Linux 5.8 and later; not FUSE, whose syncfs asks the
++ * server for nothing). A table of many small files otherwise spends its time in
++ * thousands of fsyncs.
++ *
++ * Open the tree BEFORE the first write under it: syncfs reports a writeback error
++ * the descriptor has not seen, and a descriptor opened after the writes samples
++ * the filesystem's error state late, so an error that another syncfs (another
++ * process, `sync -f`, a second import) saw first would be lost. A per-file fsync
++ * has no such hole.
++ *
++ *   int h = ray_file_sync_tree_begin(root);      // before the writes
++ *   ... write ...
++ *   if (!ray_file_sync_tree_end(h)) { sync each file }   // or _abort(h) on failure
++ *
++ * begin returns a descriptor (>= 0), RAY_SYNC_TREE_NONE (-1) where the caller must
++ * sync each file (no such call, an old kernel, a filesystem not known to report
++ * errors, a missing tree, ray_file_sync_tree_force_fallback), or RAY_SYNC_TREE_SKIP
++ * (-2) under ray_fsync_disabled(), where there is nothing to flush. end flushes
++ * and closes: true when everything is flushed (always for SKIP, never for NONE),
++ * false when the flush failed, and the caller then syncs each file, which finds
++ * the error itself. abort closes without flushing.
++ *
++ * It waits for ALL the dirty data of the filesystem, other processes' included:
++ * on a busy shared volume the last step of an import can take longer than its own
++ * data needs. It is not a completeness check (a missing file is not noticed, as
++ * the per-file loop noticed it) and cannot be interrupted: the writers report
++ * their own errors and cancellation. */
++#define RAY_SYNC_TREE_NONE (-1)
++#define RAY_SYNC_TREE_SKIP (-2)
++int  ray_file_sync_tree_begin(const char* root);
++bool ray_file_sync_tree_end(int handle);
++void ray_file_sync_tree_abort(int handle);
++/* Test-suite knob: while set, ray_file_sync_tree_begin answers NONE, so the
++ * per-file fallback runs where syncfs would be used (it is the only path on other
++ * hosts and old kernels, and the Linux suite would not exercise it otherwise). */
++void ray_file_sync_tree_force_fallback(bool on);
+ ray_err_t ray_file_rename(const char* old_path, const char* new_path);
++/* Publish a new path without replacing any existing destination, including
++ * an empty directory.  Uses the host's no-replace rename; where the host or
++ * filesystem lacks one, ray_file_rename_new_emulated (never a racy
++ * check-then-rename). */
++ray_err_t ray_file_rename_new(const char* old_path, const char* new_path);
++/* No-replace rename from portable primitives.  A directory: mkdir claims
++ * the name atomically, then rename replaces only that empty placeholder
++ * (an empty directory is briefly visible at new_path).  A file: link, then
++ * unlink.  POSIX only; exposed for tests. */
++ray_err_t ray_file_rename_new_emulated(const char* old_path, const char* new_path);
+ ray_err_t ray_mkdir(const char* path);
+ ray_err_t ray_mkdir_p(const char* path);  /* like `mkdir -p` */
++/* A file in memory (Linux memfd), which no filesystem writes back; like
++ * anonymous memory, its pages can still be swapped out where there is swap.
++ * Its descriptor, and in path[cap] the path that opens it again, each open
++ * with an offset of its own, while the descriptor stays open.
++ * RAY_FD_INVALID where the host has none, or that path does not open it. */
++ray_fd_t ray_file_open_mem(char* path, size_t cap);
+ 
+ #endif /* RAY_FILEIO_H */
+diff --git a/src/store/hnsw.h b/src/store/hnsw.h
+index fc1bd665..295aee98 100644
+--- a/src/store/hnsw.h
++++ b/src/store/hnsw.h
+@@ -125,4 +125,14 @@ int64_t ray_hnsw_search_filter(const ray_hnsw_t* idx,
+ /* --- Accessors --- */
+ int32_t ray_hnsw_dim(const ray_hnsw_t* idx);
+ 
++/* --- Persistence --- */
++ray_err_t ray_hnsw_save(const ray_hnsw_t* idx, const char* dir);
++ray_hnsw_t* ray_hnsw_load(const char* dir);
++ray_hnsw_t* ray_hnsw_mmap(const char* dir);
++
++/* True iff n_nodes * dim * sizeof(float) (the vectors block) fits in size_t,
++ * with n_nodes and dim > 0.  The loader uses it to reject a crafted header
++ * that would overflow the vectors allocation; exposed for direct unit test. */
++bool ray_hnsw_vec_size_valid(int64_t n_nodes, int32_t dim);
++
+ #endif /* RAY_HNSW_H */
+diff --git a/src/store/serde.h b/src/store/serde.h
+index e30cdb00..8c85175d 100644
+--- a/src/store/serde.h
++++ b/src/store/serde.h
+@@ -62,9 +62,18 @@
+ /* Wire-only null marker (not a valid ray_t type) */
+ #define RAY_SERDE_NULL 126
+ 
++/* Byte order marker written into ray_ipc_header_t.endian (0 = little, 1 = big).
++ * The payload is native-endian column bytes, so a peer rejects any frame whose
++ * byte order differs from its own rather than silently mis-ordering values. */
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++#define RAY_SERDE_ENDIAN 1
++#else
++#define RAY_SERDE_ENDIAN 0
++#endif
++
+ typedef struct ray_ipc_header_t {
+     uint32_t prefix;     /* RAY_SERDE_PREFIX */
+-    uint8_t  version;    /* RAY_VERSION_MAJOR */
++    uint8_t  version;    /* RAY_SERDE_WIRE_VERSION */
+     uint8_t  flags;      /* 0 */
+     uint8_t  endian;     /* 0 = little */
+     uint8_t  msgtype;    /* 0 = async, 1 = sync, 2 = response */
+@@ -97,10 +106,19 @@ int64_t ray_serde_size(ray_t* obj);
+  * Buffer must have at least ray_serde_size(obj) bytes. */
+ int64_t ray_ser_raw(uint8_t* buf, ray_t* obj);
+ 
++/* An error record carries the error's own message (ray_err_msg), fixed
++ * when the error was made: the size pass and the write pass agree on it
++ * whatever is raised between them. */
++
+ /* Deserialize object from buffer. Returns reconstructed ray_t*.
+  * *len is updated to reflect bytes consumed. */
+ ray_t*  ray_de_raw(uint8_t* buf, int64_t* len);
+ 
++/* Decode a raw payload using the record layout associated with its header.
++ * Needed by journals, which may contain frames written before a wire-format
++ * upgrade. */
++ray_t*  ray_de_raw_version(uint8_t* buf, int64_t* len, uint8_t version);
++
+ /* Top-level: serialize to U8 vector with IPC header */
+ ray_t*  ray_ser(ray_t* obj);
+ 
+diff --git a/src/table/sym.h b/src/table/sym.h
+index e334e332..ec86d2bb 100644
+--- a/src/table/sym.h
++++ b/src/table/sym.h
+@@ -50,6 +50,20 @@
+ #define RAY_IS_SYM(t)         ((t) == RAY_SYM)
+ #define RAY_SYM_ELEM(attrs)   (1u << ((attrs) & RAY_SYM_W_MASK))  /* 1,2,4,8 */
+ 
++/* Private ids: names of a query's private columns (the free vectors an
++ * aggregate reads as rows, #1462).  The symbol table never issues one: its
++ * ids stay below RAY_SYM_PRIVATE_LO (the interning paths refuse past it),
++ * so no string a user writes, casts, evals or receives over the wire can
++ * name one, and ray_sym_str has no string for one.  ray_sym_is_private is
++ * the only test for one. */
++#define RAY_SYM_PRIVATE_LO  ((int64_t)0x80000000)
++#define RAY_SYM_PRIVATE_HI  ((int64_t)0xFFFFFFFE)
++static inline bool ray_sym_is_private(int64_t id) {
++    return id >= RAY_SYM_PRIVATE_LO && id <= RAY_SYM_PRIVATE_HI;
++}
++/* The private id of slot k of a query (k from 0). */
++static inline int64_t ray_sym_private(int64_t k) { return RAY_SYM_PRIVATE_HI - k; }
++
+ /* Determine optimal SYM width for a given dictionary size */
+ static inline uint8_t ray_sym_dict_width(int64_t dict_size) {
+     if (dict_size <= 255)        return RAY_SYM_W8;
+@@ -122,6 +136,26 @@ static inline int64_t ray_sym_vec_lookup(ray_t* vec, const char* s, size_t n) {
+  * Caller must guarantee single-threaded access. */
+ int64_t ray_sym_intern_prehashed(uint32_t hash, const char* str, size_t len);
+ 
++/* Intern n pre-hashed, already-deduplicated strings under a single lock.
++ * Semantically identical to n ray_sym_intern calls (same ids, same dotted-
++ * segment caching); it only amortizes the lock round-trip, which matters
++ * for decoders that intern a whole column at once.  Returns 0, or -1 if
++ * any intern failed, in which case out_ids is only partially filled. */
++int64_t ray_sym_intern_batch(const uint32_t* hashes, const char* const* strs,
++                             const size_t* lens, int64_t n, int64_t* out_ids);
++/* The same for VALUES: no dotted-segment caching (see sym.c). */
++int64_t ray_sym_intern_batch_no_split(const uint32_t* hashes, const char* const* strs,
++                                      const size_t* lens, int64_t n, int64_t* out_ids);
++
++/* The atoms of n runtime ids under one lock (NULL where unknown); borrowed. */
++void ray_sym_str_batch(const int64_t* ids, int64_t n, ray_t** out);
++
++/* Monotonic counter bumped by ray_sym_init and ray_sym_destroy.  A cache
++ * keyed on sym ids is valid only while this is unchanged: ids are stable
++ * for the table's lifetime, but a teardown frees the atoms they point at. */
++uint64_t ray_sym_epoch(void);
++
++
+ /* ---- Dotted name resolution (namespace paths) ---------------------------
+  * A symbol whose name contains one or more '.' is a *dotted* sym.  At intern
+  * time we memchr once, split the name on '.', intern each segment, and cache
+@@ -153,4 +187,25 @@ static inline size_t ray_sym_bytes_upper(size_t len) {
+     return 32 + chars_block;
+ }
+ 
++/* Test hooks: addresses and size of the lock, g_sym and g_sym_inited. */
++uintptr_t ray_sym_test_lock_addr(void);
++uintptr_t ray_sym_test_table_addr(void);
++size_t    ray_sym_test_table_size(void);
++size_t    ray_sym_test_arena_chunks(void);
++uintptr_t ray_sym_test_inited_addr(void);
++void      ray_sym_test_set_lazy_min_bytes(size_t bytes);
++
++typedef struct ray_read_budget ray_read_budget_t;
++/* Loads any names a mapped symbol file still backs only by the mapping, so a
++ * publication can inspect the whole table.  Adds no name and changes no id. */
++bool ray_sym_materialize_lazy(void);
++/* Publish value symbols and their dotted-name segments all-or-nothing.
++ * Inputs are copied before locking; outputs remain unchanged on failure.
++ * Every new name, including dotted segments, counts against the host's
++ * max_symbols total-count cap, checked under the commit lock.
++ * Caller must prebuild all fallible result/fixup work before publication. */
++bool ray_sym_publish_values(ray_read_budget_t* budget,
++                            const char* const* strings, const size_t* lengths,
++                            size_t count, uint32_t max_symbols, int64_t* out_ids);
++
+ #endif /* RAY_SYM_H */
+-- 
+2.43.0
+

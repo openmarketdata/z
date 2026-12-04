@@ -1,0 +1,73 @@
+From 3ab0449345d8ce4ac2d0d587747aab4e29f1ca5a Mon Sep 17 00:00:00 2001
+From: openmarketdata <openmarketdata@gmail.com>
+Date: Fri, 4 Dec 2026 14:40:59 -0500
+Subject: [PATCH 13/14] q_io: RAY_FADV_DONTNEED defaults on; =0 disables
+
+Read/write-once I/O is the common case for this engine's workloads;
+the cache-preserving behavior now requires an explicit opt-out.
+
+Generated with [Devin](https://devin.ai)
+
+Co-Authored-By: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+---
+ AGENTS.md           |  6 ++++--
+ src/qlang/io/q_io.c | 11 +++++++----
+ 2 files changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 160f528d..c906a9c3 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -42,7 +42,8 @@ caller-heap pass 5 — see commit 77e1a85f.
+ 
+ ## Env flags added by peachq (not upstream)
+ 
+-- `RAY_FADV_DONTNEED=1` — `posix_fadvise(POSIX_FADV_DONTNEED)` each range read
++- `RAY_FADV_DONTNEED` — ON BY DEFAULT, `RAY_FADV_DONTNEED=0` disables.
++  `posix_fadvise(POSIX_FADV_DONTNEED)` each range read
+   via io_local_read (read1/`1:`/read0 file transport) and q_io_read_fd
+   (sequential handle reads), and — for spans >= 8MB — `sync_file_range`
+   (WAIT_BEFORE|WRITE|WAIT_AFTER) + DONTNEED after each q_io_fwrite /
+@@ -50,4 +51,5 @@ caller-heap pass 5 — see commit 77e1a85f.
+   write-behind END). Read-once ETL inputs and write-once outputs stop
+   filling the page cache; matters on WSL2 where the guest never feels
+   reclaim pressure. Splayed-column reads (q_io_pread) are NOT covered —
+-  those want cache.
++  those want cache. Set =0 when a workload re-reads files or shares them
++  across processes.
+diff --git a/src/qlang/io/q_io.c b/src/qlang/io/q_io.c
+index b12060d3..92538093 100644
+--- a/src/qlang/io/q_io.c
++++ b/src/qlang/io/q_io.c
+@@ -27,7 +27,6 @@
+ #include "qlang/net/q_wirefile.h" /* the format writers behind q_io_set */
+ #include "qlang/net/q_http_client.h" /* the http half of the resource-read seam */
+ #include "qlang/ops/q_sys.h"     /* q_sys_started_restricted / _blocked — the -u 1 and -b a process started with */
+-#include "core/platform.h"   /* ray_env_flag — the RAY_FADV_DONTNEED read-once switch */
+ #include "lang/eval.h"      /* ray_eval_get_restricted */
+ #include "lang/env.h"       /* ray_fn_unary — the .fs.i.rmtree native */
+ #include "lang/internal.h"  /* ray_fs_list_fn — the quarry's sorted directory listing */
+@@ -311,13 +310,17 @@ ray_t* q_io_truncate(const char* path, int64_t len) {
+     return bad ? q_err(QE_IO) : NULL;
+ }
+ 
+-/* RAY_FADV_DONTNEED=1: a read-once process (bulk ETL) drops each range it has
++/* RAY_FADV_DONTNEED: a read-once process (bulk ETL) drops each range it has
+  * consumed from the page cache, so the cache does not fill with files no one
+  * will read again — on WSL2 the guest never feels pressure to reclaim them.
+- * Off by default: a file read twice is faster served from cache. */
++ * ON by default; RAY_FADV_DONTNEED=0 (or empty) turns it off for workloads
++ * that read the same files twice or share them with other processes. */
+ static int io_fadv_drop(void) {
+     static int v = -1;
+-    if (v < 0) v = ray_env_flag("RAY_FADV_DONTNEED") ? 1 : 0;
++    if (v < 0) {
++        const char* e = getenv("RAY_FADV_DONTNEED");
++        v = !e || (*e && !(e[0] == '0' && e[1] == '\0'));
++    }
+     return v;
+ }
+ 
+-- 
+2.43.0
+

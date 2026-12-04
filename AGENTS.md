@@ -1,0 +1,83 @@
+# z — patched peachq build
+
+z = peachq (pinned in `heads.lock`) + `patches/` applied in order, built with
+`make` (Q_TARGET=z). `apply.sh` does clone→am→build→smoke-test; `update.sh`
+rebases the series onto a newer peachq HEAD and re-exports it.
+
+## Layout
+
+- `heads.lock` — `<name> <sha> <url> <branch>` per upstream. The peachq line
+  is the exact commit the patch series applies onto (git am, no fuzz). The
+  rayforce line records the upstream HEAD whose progress the sync patches
+  carry — advanced only by a manual sync wave (below).
+- `patches/0001..0015` — the series. 0001 memory work, 0002–0008 rayforce
+  sync waves, 0009–0013 RAY_FADV_DONTNEED, 0014 aged/budgeted heap release,
+  0015 branding (binary `z`, banner de-branded).
+- Workdir (default `../z-build`) is a peachq clone with branch `z`; it is
+  disposable — everything durable lives here.
+
+## Iteration loops
+
+**peachq moved** (the common case): `./update.sh`. It git-am --3way's the
+series onto origin/main; conflicts stop at the failing patch — resolve in
+the workdir, `git am --continue`, then `RESUME=1 ./update.sh`. The series
+is re-exported from scratch, so resolved conflicts are baked into the
+regenerated patches (the series stays apply-clean against the new pin).
+
+**rayforce moved** (a sync wave): manual, per-file 3-way merge in the
+workdir on branch `z`, then `RESUME=1 ./update.sh` to fold the wave commit
+into the series, and hand-edit the rayforce line in heads.lock. Mechanics:
+
+1. Per shared file, base = the rayforce commit whose blob has minimal diff
+   to the peachq copy (`git -C rayforce log --follow -- src/F`, then diff
+   each historical blob; cache the result — it only changes when peachq
+   touches the file).
+2. `git merge-file -p ours.c base.c theirs.c > merged.c` — ALWAYS the `-p`
+   form; the in-place form fails silently inside `while read` loops (stdin
+   consumption), which once produced 0-byte files (ops.h truncation).
+3. Conflicts: peachq side wins semantic forks, upstream side wins pure
+   additions. Translate upstream type codes: `RAY_U8` → `RAY_BYTE_ONLY`
+   (peachq poisons RAY_U8; same byte semantic, different enum value).
+4. Build-triage: revert any file that needs upstream-only subsystems
+   (enccol/colbind/colrange/colgather enc-column model, qstats, io/ layer,
+   read_budget, ray_col_meta_t, walkmemo.c, xport/poll redesign). These
+   are the multi-week port, not a sync.
+5. HAZARD — Frankenstein merges that compile: a merged header can silently
+   drop peachq decls/struct fields upstream deleted (runtime.h lost
+   ray_vm_t.err/mem_budget; env.h widened ray_env_scope_bind). After any
+   header merge, diff the symbol set against the pre-merge file.
+
+## Semantic fork lines (peachq side always wins these)
+
+kdb type numbering (RAY_BYTE_ONLY=4 vs upstream RAY_U8=2, RAY_TYPE_COUNT 22
+vs 17), live-infinity floats (only NaN is null), `-u`/`-b` IPC flags vs
+upstream `-U`, RAY_TEMPORAL32/64_CASES, RAY_LIST_MAPMARK "kxn" aux mark,
+kdb g/p attrs, the `peach` pool model, poll.c `.blocked` auth.
+
+## What the patches carry (beyond the sync waves)
+
+- **RAY_FADV_DONTNEED** (default ON, `=0` disables): posix_fadvise(DONTNEED)
+  on each consumed read range (io_local_read, q_io_read_fd) and, for spans
+  >= 8MB, sync_file_range(WAIT_BEFORE|WRITE|WAIT_AFTER)+DONTNEED after
+  q_io_fwrite/q_io_write_fd. Splayed reads (q_io_pread) deliberately not
+  covered — those want cache. Why: on WSL2 the guest never feels reclaim
+  pressure; measured — cache tracks rd+wr bytes 1:1 without it (crashed the
+  host), stays flat with it. kdb+/kdb-x/lq all lack this (strace-verified:
+  only WILLNEED/SEQUENTIAL prefetch hints).
+- **Aged/budgeted heap release** (upstream rayforce design): blk->attrs on
+  free blocks counts GC pass-5 visits; release after 3 visits; incremental
+  (heap,order) cursor, 2048 visits / 64 releases per pass. Replaced the
+  earlier eager MADV_DONTNEED-at-coalesce (patch 0001 introduces eager,
+  0014 replaces it — kept as two patches so the series mirrors history).
+- **Branding** (0015): Q_TARGET=z, banner `z MAJOR.MINOR DATE` (tty only).
+  `\l pq` stdlib and .pq namespaces are functional naming, untouched.
+
+## Build & verify
+
+    ./apply.sh              # full pipeline into ../z-build
+    echo 'sum til 10' | ../z-build/z -q    # -> 45
+    printf '\\\\\n' | script -qc '../z-build/z' /dev/null | head -1  # banner
+
+No test suite ships in peachq; smoke = build green + sum/groupby + the
+banner check. For memory verification: alloc/free 2GB, .Q.gc[] x4 — RSS
+must hold through gc1-3 (aging) and drop at gc4.
