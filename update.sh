@@ -30,8 +30,10 @@ git fetch origin
 if [[ "${RESUME:-0}" != 1 ]]; then
     NEW_SHA=$(git rev-parse origin/main)
     git checkout -B z "$NEW_SHA"
+    # --empty=drop: a patch whose content already landed upstream becomes an
+    # empty commit under --3way; drop it so the series self-prunes.
     git -c user.name="z-build" -c user.email="z@localhost" \
-        am --3way "$Z"/patches/*.patch || {
+        am --3way --empty=drop "$Z"/patches/*.patch || {
         echo "CONFLICT: resolve in $WORK, 'git am --continue' (repeat as"
         echo "needed), then: RESUME=1 $Z/update.sh $WORK"
         exit 1

@@ -1,15 +1,20 @@
 # z — patched peachq build
 
 z = peachq (pinned in `heads.lock`) + `patches/` applied in order, built with
-`make` (Q_TARGET=z). `apply.sh` does clone→am→build→smoke-test; `update.sh`
-rebases the series onto a newer peachq HEAD and re-exports it.
+`make` (Q_TARGET=z). `check.sh` validates (read-only: HEAD drift, upstreamed
+patches, apply dry-run); `apply.sh` does clone→am→build→smoke-test;
+`update.sh` rebases the series onto a newer peachq HEAD and re-exports it.
+The update protocol is the `z-sync` skill (.devin/skills/z-sync/SKILL.md) —
+start there; this file holds the deep background it references.
 
 ## Layout
 
 - `heads.lock` — `<name> <sha> <url> <branch>` per upstream. The peachq line
   is the exact commit the patch series applies onto (git am, no fuzz). The
   rayforce line records the upstream HEAD whose progress the sync patches
-  carry — advanced only by a manual sync wave (below).
+  carry — advanced only by a manual sync wave (below). rayforce's branch is
+  `dev` (it has no main). check.sh maintains pristine sibling clones
+  ../peachq and ../rayforce (fetch only, never committed to).
 - `patches/0001..0015` — the series. 0001 memory work, 0002–0008 rayforce
   sync waves, 0009–0013 RAY_FADV_DONTNEED, 0014 aged/budgeted heap release,
   0015 branding (binary `z`, banner de-branded).
