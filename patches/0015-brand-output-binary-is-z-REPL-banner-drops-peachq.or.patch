@@ -1,7 +1,7 @@
-From 209e145de4e594f1968e6537697d19285232d964 Mon Sep 17 00:00:00 2001
+From d09e813a5e3b9bcac13765dcb5e0acb8432d1fd9 Mon Sep 17 00:00:00 2001
 From: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 17:40:37 -0500
-Subject: [PATCH] brand: output binary is z; REPL banner drops peachq.org
+Subject: [PATCH 15/15] brand: output binary is z; REPL banner drops peachq.org
 
 Q_TARGET=z (make clean still removes legacy q.exe) and the tty banner
 prints 'z MAJOR.MINOR DATE' with no URL. Everything else (\l pq stdlib,

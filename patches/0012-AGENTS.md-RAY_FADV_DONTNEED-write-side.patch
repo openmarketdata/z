@@ -1,7 +1,7 @@
-From 7854a3aaa72549c0b4ffbc71a4e3cb27c13f680d Mon Sep 17 00:00:00 2001
+From e6c4fac62c14c0ee15274f6af487acf73156e0d5 Mon Sep 17 00:00:00 2001
 From: openmarketdata <openmarketdata@gmail.com>
 Date: Fri, 4 Dec 2026 14:29:54 -0500
-Subject: [PATCH 12/14] AGENTS.md: RAY_FADV_DONTNEED write side
+Subject: [PATCH 12/15] AGENTS.md: RAY_FADV_DONTNEED write side
 
 Generated with [Devin](https://devin.ai)
 
