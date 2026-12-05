@@ -17,6 +17,7 @@ if [[ ! -d "$WORK/.git" ]]; then
 fi
 cd "$WORK"
 git fetch origin
+git am --abort 2>/dev/null || true   # clear any mid-series state from a failed run
 git checkout -B z "$PQ_SHA"
 
 git -c user.name="z-build" -c user.email="z@localhost" \

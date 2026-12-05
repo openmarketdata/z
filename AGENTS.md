@@ -3,13 +3,15 @@
 z = peachq (pinned in `heads.lock`) + `patches/` applied in order, built with
 `make` (Q_TARGET=z). `check.sh` validates (read-only: HEAD drift, upstreamed
 patches, apply dry-run); `apply.sh` does clone→am→build→smoke-test;
-`update.sh` rebases the series onto a newer peachq HEAD and re-exports it.
+`update.sh` rebases the series onto a newer peachq HEAD and re-exports it;
+`verify.sh` is the post-build gate (smoke, banner, heap aging, probes);
+`gen-syncmap.sh` regenerates `sync.map` (per-file sync dispositions).
 The update protocol is the `z-sync` skill (.devin/skills/z-sync/SKILL.md) —
 start there; this file holds the deep background it references.
 
 ## Layout
 
-- `heads.lock` — `<name> <sha> <url> <branch>` per upstream. The peachq line
+- `heads.lock` — `<name> <sha> <url> <ref>` per upstream. The peachq line
   is the exact commit the patch series applies onto (git am, no fuzz). The
   rayforce line records the upstream HEAD whose progress the sync patches
   carry — advanced only by a manual sync wave (below). rayforce is tracked
@@ -17,9 +19,18 @@ start there; this file holds the deep background it references.
   development churn; check.sh flags only a NEW RELEASE. check.sh maintains
   pristine sibling clones ../peachq and ../rayforce (fetch only, never
   committed to).
-- `patches/0001..0015` — the series. 0001 memory work, 0002–0008 rayforce
-  sync waves, 0009–0013 RAY_FADV_DONTNEED, 0014 aged/budgeted heap release,
-  0015 branding (binary `z`, banner de-branded).
+- `patches/` — the series, re-exported by update.sh after every rebase;
+  patch NUMBERS are not stable (`--empty=drop` renumbers), refer to
+  patches by subject. Currently: memory release, rayforce sync waves,
+  RAY_FADV_DONTNEED, aged/budgeted heap release, branding (`z` binary,
+  de-branded banner), .Q.l.
+- `sync.map` — generated (gen-syncmap.sh), never hand-edited. Per-src-file
+  disposition vs the locked rayforce sha: adopted/merged (wave base =
+  blob@locked-sha), blocked (upstream needs absent headers → revert
+  again), reverted/diverged (needs base search or fork ruling),
+  absent/local (outside the shared set).
+- `probes.txt` — kdb+ changelog-derived behavioral probes (from
+  ../k/tests/README.txt extraction); verify.sh diffs z vs kq on each.
 - Workdir (default `../z-build`) is a peachq clone with branch `z`; it is
   disposable — everything durable lives here.
 
@@ -33,9 +44,13 @@ regenerated patches (the series stays apply-clean against the new pin).
 
 **rayforce moved** (a sync wave): manual, per-file 3-way merge in the
 workdir on branch `z`, then `RESUME=1 ./update.sh` to fold the wave commit
-into the series, and hand-edit the rayforce line in heads.lock. Mechanics:
+into the series, hand-edit the rayforce line in heads.lock, and rerun
+`./gen-syncmap.sh`. Plan the wave from `sync.map` first — merged/adopted
+files have a known base (blob@locked-sha); blocked files will revert;
+only diverged files need the search below. Mechanics:
 
-1. Per shared file, base = the rayforce commit whose blob has minimal diff
+1. Per shared file lacking a known base, base = the rayforce commit whose
+   blob has minimal diff
    to the peachq copy (`git -C rayforce log --follow -- src/F`, then diff
    each historical blob; cache the result — it only changes when peachq
    touches the file).
@@ -82,9 +97,9 @@ kdb g/p attrs, the `peach` pool model, poll.c `.blocked` auth.
 ## Build & verify
 
     ./apply.sh              # full pipeline into ../z-build
-    echo 'sum til 10' | ../z-build/z -q    # -> 45
-    printf '\\\\\n' | script -qc '../z-build/z' /dev/null | head -1  # banner
+    ./verify.sh             # smoke + banner + heap aging + probes.txt vs kq
 
-No test suite ships in peachq; smoke = build green + sum/groupby + the
-banner check. For memory verification: alloc/free 2GB, .Q.gc[] x4 — RSS
-must hold through gc1-3 (aging) and drop at gc4.
+verify.sh hard-fails on: smoke regressions, missing/misbranded banner,
+and heap-aging violations (2GB alloc+free must plateau through early
+.Q.gc[] passes then drop — RAY_FREE_AGE_RELEASE=3). Probe diffs vs kq
+are informational (legitimate fork semantics differ).

@@ -9,6 +9,8 @@
 # - Reports HEAD drift per upstream (lock sha vs origin/<branch>).
 # - For each patch: reverse-apply test against the new peachq HEAD —
 #   success means the content is ALREADY UPSTREAM and the patch can drop.
+#   Note: only FULLY-landed patches are flagged; a partially absorbed
+#   patch passes this check and surfaces later as an am conflict.
 # - Dry-runs `git am --3way` of the whole series in a throwaway worktree
 #   and reports the first conflicting patch, if any.
 #
@@ -32,7 +34,9 @@ while read -r name sha url ref; do
     if [[ "$ref" == tag:* ]]; then
         # Release-tag tracking: drift = a newer vX.Y.Z release exists.
         locked="${ref#tag:}"
-        newest=$(git -C "$dir" tag -l 'v*' --sort=-v:refname | head -1)
+        # strict vX.Y.Z only — prerelease tags (v4.0.0-rc1) sort highest
+        # under -v:refname and would false-positive a NEW RELEASE
+        newest=$(git -C "$dir" tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -1)
         if [[ "$newest" == "$locked" ]]; then
             echo "$name: up to date (release $locked; synced sha $sha)"
         else

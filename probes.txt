@@ -1,0 +1,63 @@
+"U"$"71582789:00"               / was 00:44 , now 0Nu   / for minute,second,time,timestamp,timespan return null when converting from a string causes overflow of respective type. for example
+"V"$"596524:00:00"              / was -**:28:16 , now 0Nv
+"T"$"1111111111:00:00.000"      / was -**:36:52.608 , now 0Nt
+"P"$"2020.12.01D11111111111111" / was 2064.10.26D06:34:55.000000000 , now 0Np
+"N"$"106751D23:47:16.9"         / was -106751D23:47:16.809551616 , now 0Nn
+0W 1#til 3   / fix limit check being applied in take when x is a vector, where x includes zero
+0W 0#til 3     / segfault; now 'limit
+1 0W 0#til 3   / segfault; now 'limit
+"\n"$("123";"456")   / "\n"$ was segfaulting, e.g.
+select avg x from t
+0x01*/0x01020304   / x*/y with byte or short x returned wrong result since kdb+3.3, e.g.
+1h*/1 2 3 4h
+{ if[a;1 2]:3 4 }   / assignment to if/do/while now blocked at parse time. previously could lead to seg-fault
+do:1
+select from t
+select int,a from t
+date
+select by sym,date from trade
+"type"~@[value;"select from([]1 2)where x within 1";::]   / 'select/exec .. where x within y' erroneously allowed atom y, functioning as 'where x=y'. now throws 'type
+delete a, from t   / parse error within the column list of a delete expression could seg-fault, since 4.1t 2024.02.02 e.g.
+delete .. a from t
+update c:8,d:9 from ([]a) where i=1               / was 'length
+update a by b from([a:1;b:2]) / 'type   / error if dictionary update contains by clause (previously ignored)
+{[1;2]}   / parsing lambdas with exclusively constant pattern parameters could seg-fault since 4.1t 2024.02.02, e.g.
+{d:([1;2;3]);(a:d):x} / 'type   / within lambdas, patterns with dictionary-valued filter functions could seg-fault since 4.1t 2024.02.02. now throws 'type, e.g.
+((,:)a):enlist 1; a~1   / monadic enlist pattern could seg-fault since 4.1t 2024.02.02, e.g.
+((:1+):{x}):1   / a filter function pattern with mutating LHS and pure RHS could seg-fault since 4.1t 2024.02.02, e.g.
+():1       / 'match   / top-level match of () could seg-fault since 4.1t 2024.02.02, e.g.
+f:{[x+y]x} / 'nyi   / lambda compilation now detects unsupported match expressions ahead of execution
+select %[;2]sum a from t   / in a partitioned select, projections used with aggregates could signal 'type, e.g.
+d:([k1:v1;k2:v2;..]);    k1:1;d:([k1;k2:2]);   d:([1;2]);d~([x:1;x1:2])   / dictionary literal syntax extends table/keytable literals. same rules w.r.t implicit key names apply:
+([k1:;k2:])[1;"a"] / ~ ([k1:1;k2:"a"]); compare: (;)[1;"a"] ~ (1;"a")
+var(1;2i)   / Since 4.1t 2022.04.15, var/svar/dev/sdev could seg fault on general list comprising different types
+var(1 2;3 4i)
+a:100000#0f   / improvement to '?' (find) for unsorted real/float vectors when searching for null e.g.
+a:100000#0e;
+([k:1 2 3]s:110b;t:1 2 3)^([k:1 2 3]t:3 4 5)   / fill (^) with keyed tables could give inconsistent results depending on the key order, since v 3.2, e.g.
+([k:1 2 3]s:110b;t:1 2 3)^reverse ([k:1 2 3]t:3 4 5)
+0N!" "vs"x"$"a b";   / vs on byte vector was erroneously inferring type from the rhs argument since 4.1t 2021.09.03, e.g.
+0N!0x20 vs"x"$"a b";
+csv 0:([]("foo\nbar";"baz"))   / csv export of symbol or character vector values containing newlines "\n" are now enclosed in double quotes e.g.
+select link.x by sym from trade   / in partitioned table queries, references to linked columns under group by no longer require remapping the foreign column for every group
+trade
+select sum x by y from ([](1 2;3 4);y:-1 1h)   / aggregation of non-vector types by type short with negative values failed with 'length
+var each(m;M;t;T)
+dev each(m;M;t;T)
+svar each(m;M;t;T)
+sdev each(m;M;t;T)
+{x}[;1]   / projection creation from a lambda/foreign will result in a rank error if too many parameters defined, e.g.
+h"1+2"
+where 0W 0W 1 1   / improved limit check for where long vector, was seg-faulting when input overflowed, e.g.
+-25!(1#0N;"aaa")   / using -25! with a null handle will print '0N' as the handle in the error message, previously would print '-9223372036854775808', e.g.
+0Nh~"H"$" "   / "H"$" " was parsing as 0h rather than 0Nh, since 4.1 2021.09.03, e.g.
+0x0203 sv 0x0203 vs "x"$til 6   / vs/sv extended to byte vectors, e.g.
+0x02 vs "x"$til 5
+0Nh~"H"$"32768"   / parsing values outside of the short domain was clamping them to +/-0Wh instead of to 0Nh. e.g.
+0 wavg 0 1   / 0 wavg x is now 0n, consistent with other cases, e.g.
+"0Wh"~-3!0Wh   / display for 0Wh was not consistent with 0Wi, as it printed the underlying value 32767h. e.g.
+select last x by n:i from ([]([]a:enlist"AB")) where i=0   / select with a simple aggregate on table-valued column and where clause was throwing 'type, e.g.
+-120!'.mm.a:1   / variables in namespaces ".m*" could be incorrectly assigned to memory domain 1, e.g.
+.1 .2 .3 .4 .5 .6~.1 xbar .1 .2 .3 .4 .5 .6   / xbar was incorrect for float input, since v3.0. e.g.
+4.4~1.1 xbar 5
+string[x]~raze string vs[10;x:"j"$2 xexp 55]   / x vs y for ints was erroneous for y>2^53. e.g.
