@@ -1,7 +1,7 @@
 From 8f2179f708830f8845c762c32fbd8b0b694a7e97 Mon Sep 17 00:00:00 2001
 From: openmarketdata <openmarketdata@gmail.com>
 Date: Fri, 4 Dec 2026 12:35:21 -0500
-Subject: [PATCH 01/15] mem: release freed pages to the OS eagerly and at GC
+Subject: [PATCH 01/16] mem: release freed pages to the OS eagerly and at GC
 
 heap_coalesce now MADV_DONTNEEDs coalesced blocks >=2MB so the free
 path decommits pages instead of holding them at the arena high-water

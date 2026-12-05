@@ -1,0 +1,47 @@
+From b1089d262ace60c5bea01d7e2d8643efa625f478 Mon Sep 17 00:00:00 2001
+From: z-build <z@localhost>
+Date: Fri, 4 Dec 2026 21:24:28 -0500
+Subject: [PATCH 16/16] =?UTF-8?q?dotq:=20implement=20.Q.l=20=E2=80=94=20lo?=
+ =?UTF-8?q?ad=20a=20file/directory,=20verb=20form=20of=20\l?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+kdb's .Q.l loads a database directory (or script/object file) as \l
+does; single-homes on q_sys_load via system"l ". string is atomic
+(char list -> list of 1-char strings) so only non-10h args are
+stringified. Drops the not-built row from help-builtins-gaps.tsv so
+the highlighter colours it.
+---
+ qlib/help-builtins-gaps.tsv | 1 -
+ src/qlang/dotq.q            | 2 ++
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/qlib/help-builtins-gaps.tsv b/qlib/help-builtins-gaps.tsv
+index 0753b17e..f899265d 100644
+--- a/qlib/help-builtins-gaps.tsv
++++ b/qlib/help-builtins-gaps.tsv
+@@ -10,7 +10,6 @@
+ .Q.Cf	unimplemented	out-of-scope
+ .Q.dsftg	unimplemented	out-of-scope
+ .Q.fk	unimplemented	not-built
+-.Q.l	unimplemented	not-built
+ .Q.li	unimplemented	not-built
+ .Q.lo	unimplemented	not-built
+ .Q.p1	unimplemented	not-built
+diff --git a/src/qlang/dotq.q b/src/qlang/dotq.q
+index 4e61c964..924086a5 100644
+--- a/src/qlang/dotq.q
++++ b/src/qlang/dotq.q
+@@ -98,6 +98,8 @@
+ .Q.V:{$[98h<>type x;flip x;0b~.Q.qp x;c!x c:cols x;flip x]};
+ 
+ / ---- General-purpose utils (ref/dotq.md) ----
++/ .Q.l: load a file or directory, as `\l` does — the verb form of the loader (help-builtins: "load a database directory as \l does").
++.Q.l:{system"l ",$[10h=type x;x;string x]};
+ .Q.dd:{` sv x,`$string y};
+ / .Q.addmonths: x(date) + y months; a day offset past the shorter target month spills forward.
+ .Q.addmonths:{[x;y] (`date$(`month$x)+y)+x-`date$`month$x};
+-- 
+2.43.0
+

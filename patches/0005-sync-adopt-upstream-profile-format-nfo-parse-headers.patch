@@ -1,7 +1,7 @@
 From 1b80c0d088a57a1122e1c92c9f6ca66a12ad975c Mon Sep 17 00:00:00 2001
 From: openmarketdata <openmarketdata@gmail.com>
 Date: Fri, 4 Dec 2026 12:49:01 -0500
-Subject: [PATCH 05/15] sync: adopt upstream profile/format/nfo/parse headers;
+Subject: [PATCH 05/16] sync: adopt upstream profile/format/nfo/parse headers;
  keep peachq timer.h
 
 Generated with [Devin](https://devin.ai)

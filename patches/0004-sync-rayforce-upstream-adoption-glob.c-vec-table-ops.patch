@@ -1,7 +1,7 @@
 From 27023385683e3f825e34ece148f6ba371194782f Mon Sep 17 00:00:00 2001
 From: openmarketdata <openmarketdata@gmail.com>
 Date: Fri, 4 Dec 2026 12:48:27 -0500
-Subject: [PATCH 04/15] =?UTF-8?q?sync:=20rayforce=20upstream=20adoption=20?=
+Subject: [PATCH 04/16] =?UTF-8?q?sync:=20rayforce=20upstream=20adoption=20?=
  =?UTF-8?q?=E2=80=94=20glob.c,=20vec/table=20+=20ops=20headers?=
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
