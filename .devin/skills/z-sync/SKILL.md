@@ -20,7 +20,7 @@ at the repo root — read it before any non-trivial step.
 | `verify.sh` | nothing | post-build gate: smoke + banner + heap-aging RSS check (hard fails), probes.txt vs `kq` (informational). REF_BIN/REF_QHOME override the reference engine |
 | `gen-syncmap.sh` | `sync.map` | regenerate per-file rayforce dispositions (adopted/merged/blocked/reverted/diverged/local/absent) — run after every wave is folded into patches/ and the rayforce lock is bumped |
 
-## Routine update (peachq moved)
+## Routine update (new peachq release tag)
 
 1. `./check.sh` — see drift, upstreamed patches, and whether the series applies.
 2. Clean apply → `./update.sh`, then commit this repo (patches + lock change).
@@ -66,12 +66,16 @@ Then the mechanics (full detail in AGENTS.md):
 
 ## Invariants (do not break)
 
-- heads.lock format: `<name> <sha> <url> <ref>` where ref is a branch
-  name (peachq: main) or `tag:vX.Y.Z` (rayforce: releases are tagged on
-  master; dev is churn we deliberately ignore). The peachq sha is the
-  exact `git am` base; the rayforce sha is the exact synced commit (it
-  may sit a few dev commits past the tag — the tag is the release it
-  corresponds to).
+- heads.lock format: `<name> <sha> <url> <ref>` where ref is
+  `tag:<release-tag>` for BOTH upstreams — peachq tags dated builds
+  (v0.92.20261125), rayforce tags releases on master (v3.5.0; dev churn
+  is deliberately ignored). The peachq sha is the exact `git am` base;
+  the rayforce sha is the exact synced commit (it may sit a few dev
+  commits past the tag — the tag is the release it corresponds to).
+  The ref must name what the sha actually is.
+- Banner = `z <pq-tag>+<rf-tag>` via `-DZ_TAGS` (`make Z_PQ_TAG=…
+  Z_RF_TAG=…`; scripts feed it from heads.lock, bare make → `z
+  local+local`). verify.sh fails if the banner doesn't match the lock.
 - patches/ must always apply clean on the locked peachq sha — that is the
   contract apply.sh relies on. update.sh re-exports from scratch, so
   never hand-edit a patch file; fix in the workdir and re-export.

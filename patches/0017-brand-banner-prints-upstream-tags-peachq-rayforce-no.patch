@@ -1,0 +1,57 @@
+From 2ee7ada4a4bc1fe83ed60271ec53ebeb089b25df Mon Sep 17 00:00:00 2001
+From: z-build <z@localhost>
+Date: Sun, 6 Dec 2026 10:52:45 -0500
+Subject: [PATCH] brand: banner prints upstream tags (peachq+rayforce), not
+ build date
+
+Banner now reads 'z <pq-tag>+<rf-tag>' (e.g. z 0.92.20261125+3.5.0),
+fed by -DZ_TAGS scoped to qmain.o. Z_PQ_TAG/Z_RF_TAG make vars default
+to 'local' for bare builds; the z pipeline passes heads.lock refs.
+---
+ Makefile               | 7 ++++++-
+ src/qlang/repl/qmain.c | 4 ++++
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/Makefile b/Makefile
+index 8e504e59..61091701 100644
+--- a/Makefile
++++ b/Makefile
+@@ -133,7 +133,12 @@ DEFS    = -DRAY_VERSION_MAJOR=$(VERSION_MAJOR) -DRAY_VERSION_MINOR=$(VERSION_MIN
+ # cached object misses at midnight.
+ DATE_DEF   = -DRAYFORCE_BUILD_DATE=\"$(BUILD_DATE)\"
+ DATE_STEMS = $(addprefix $(BUILD_DIR)/,src/ops/system src/qlang/q_dotz src/qlang/repl/qmain)
+-$(addsuffix .o,$(DATE_STEMS)) $(addsuffix .win.o,$(DATE_STEMS)): DEFS += $(DATE_DEF)
++# Upstream release tags for the REPL banner — the z pipeline feeds them
++# from z/heads.lock; a bare make gets "local+local".
++Z_PQ_TAG   ?= local
++Z_RF_TAG   ?= local
++TAGS_DEF    = -DZ_TAGS=\"$(Z_PQ_TAG)+$(Z_RF_TAG)\"
++$(addsuffix .o,$(DATE_STEMS)) $(addsuffix .win.o,$(DATE_STEMS)): DEFS += $(DATE_DEF) $(TAGS_DEF)
+ # The version reaches these only as a -D flag, so a VERSION bump alone never rebuilt them (v0.88's q.exe said 0.85).
+ VERSION_STEMS = $(DATE_STEMS) $(addprefix $(BUILD_DIR)/,src/core/types src/qlang/net/q_http_client)
+ $(addsuffix .o,$(VERSION_STEMS)) $(addsuffix .win.o,$(VERSION_STEMS)): $(wildcard VERSION)
+diff --git a/src/qlang/repl/qmain.c b/src/qlang/repl/qmain.c
+index eca701ab..e9e9f146 100644
+--- a/src/qlang/repl/qmain.c
++++ b/src/qlang/repl/qmain.c
+@@ -523,6 +523,9 @@ int main(int argc, char** argv) {
+      * `printf … | ./q`, `</dev/null` daemons) is NOT a tty, so it never leaks
+      * into an equality golden. */
+     if (stdin_tty && !q_dotz_quiet()) {
++#ifdef Z_TAGS
++        printf("z %s\n", Z_TAGS);
++#else
+ #ifdef RAYFORCE_BUILD_DATE
+         const char* build = RAYFORCE_BUILD_DATE;
+ #else
+@@ -530,6 +533,7 @@ int main(int argc, char** argv) {
+ #endif
+         printf("z %d.%d %s\n",
+                RAY_VERSION_MAJOR, RAY_VERSION_MINOR, build);
++#endif
+         /* `\?` works in classic too (help is on the always-on bootstrap now), but
+          * classic is the kdb-clean env and the qscript runner forces it for
+          * byte-identical output — so the doors are advertised only in modern.
+-- 
+2.43.0
+

@@ -11,14 +11,14 @@ start there; this file holds the deep background it references.
 
 ## Layout
 
-- `heads.lock` — `<name> <sha> <url> <ref>` per upstream. The peachq line
-  is the exact commit the patch series applies onto (git am, no fuzz). The
-  rayforce line records the upstream HEAD whose progress the sync patches
-  carry — advanced only by a manual sync wave (below). rayforce is tracked
-  by release tags (`tag:v3.5.0`): releases are tagged on master, dev is
-  development churn; check.sh flags only a NEW RELEASE. check.sh maintains
-  pristine sibling clones ../peachq and ../rayforce (fetch only, never
-  committed to).
+- `heads.lock` — `<name> <sha> <url> <ref>` per upstream; BOTH upstreams
+  track release tags (`tag:vX.Y[.Z...]`): peachq tags dated builds
+  (v0.92.20261125), rayforce tags releases on master (v3.5.0; dev is churn
+  we ignore). The sha column is still the exact pin — peachq's is the
+  `git am` base, rayforce's the synced commit. check.sh flags a NEW
+  RELEASE when a newer strict tag exists; update.sh rebases onto it.
+  check.sh maintains pristine sibling clones ../peachq and ../rayforce
+  (fetch only, never committed to).
 - `patches/` — the series, re-exported by update.sh after every rebase;
   patch NUMBERS are not stable (`--empty=drop` renumbers), refer to
   patches by subject. Currently: memory release, rayforce sync waves,
@@ -36,11 +36,14 @@ start there; this file holds the deep background it references.
 
 ## Iteration loops
 
-**peachq moved** (the common case): `./update.sh`. It git-am --3way's the
-series onto origin/main; conflicts stop at the failing patch — resolve in
-the workdir, `git am --continue`, then `RESUME=1 ./update.sh`. The series
-is re-exported from scratch, so resolved conflicts are baked into the
-regenerated patches (the series stays apply-clean against the new pin).
+**peachq released** (a new tag; the common case): `./update.sh`. It
+git-am --3way's the series onto the newest release tag; conflicts stop
+at the failing patch — resolve in the workdir, `git am --continue`, then
+`RESUME=1 ./update.sh`. The series is re-exported from scratch, so
+resolved conflicts are baked into the regenerated patches (the series
+stays apply-clean against the new pin). heads.lock gets the new sha AND
+the new `tag:` ref — the ref must match what the sha actually is (on
+RESUME the merge-base can sit on an older tag than the newest).
 
 **rayforce moved** (a sync wave): manual, per-file 3-way merge in the
 workdir on branch `z`, then `RESUME=1 ./update.sh` to fold the wave commit
@@ -91,7 +94,10 @@ kdb g/p attrs, the `peach` pool model, poll.c `.blocked` auth.
   (heap,order) cursor, 2048 visits / 64 releases per pass. Replaced the
   earlier eager MADV_DONTNEED-at-coalesce (patch 0001 introduces eager,
   0014 replaces it — kept as two patches so the series mirrors history).
-- **Branding** (0015): Q_TARGET=z, banner `z MAJOR.MINOR DATE` (tty only).
+- **Branding** (0015 + 0017): Q_TARGET=z; banner `z <pq-tag>+<rf-tag>`
+  (tty only) — e.g. `z 0.92.20261125+3.5.0`. Fed by -DZ_TAGS scoped to
+  qmain.o via `make Z_PQ_TAG=… Z_RF_TAG=…` (apply.sh/update.sh read them
+  from heads.lock; bare make prints `z local+local`).
   `\l pq` stdlib and .pq namespaces are functional naming, untouched.
 
 ## Build & verify
@@ -99,7 +105,8 @@ kdb g/p attrs, the `peach` pool model, poll.c `.blocked` auth.
     ./apply.sh              # full pipeline into ../z-build
     ./verify.sh             # smoke + banner + heap aging + probes.txt vs kq
 
-verify.sh hard-fails on: smoke regressions, missing/misbranded banner,
-and heap-aging violations (2GB alloc+free must plateau through early
-.Q.gc[] passes then drop — RAY_FREE_AGE_RELEASE=3). Probe diffs vs kq
-are informational (legitimate fork semantics differ).
+verify.sh hard-fails on: smoke regressions, a banner that doesn't equal
+`z <pq-tag>+<rf-tag>` from heads.lock, and heap-aging violations (2GB
+alloc+free must plateau through early .Q.gc[] passes then drop —
+RAY_FREE_AGE_RELEASE=3). Probe diffs vs kq are informational
+(legitimate fork semantics differ).

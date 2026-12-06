@@ -22,6 +22,9 @@ Z=$PWD
 PARENT=$(dirname "$Z")
 rc=0
 
+# Newest strict release tag (digits and dots only — excludes -rc/-beta).
+latest_tag() { git -C "$1" tag -l 'v*' | grep -E '^v[0-9]+(\.[0-9]+)*$' | sort -V | tail -1; }
+
 echo "== upstream heads =="
 while read -r name sha url ref; do
     [[ -z "$name" || "$name" == \#* ]] && continue
@@ -34,9 +37,7 @@ while read -r name sha url ref; do
     if [[ "$ref" == tag:* ]]; then
         # Release-tag tracking: drift = a newer vX.Y.Z release exists.
         locked="${ref#tag:}"
-        # strict vX.Y.Z only — prerelease tags (v4.0.0-rc1) sort highest
-        # under -v:refname and would false-positive a NEW RELEASE
-        newest=$(git -C "$dir" tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -1)
+        newest=$(latest_tag "$dir")
         if [[ "$newest" == "$locked" ]]; then
             echo "$name: up to date (release $locked; synced sha $sha)"
         else
@@ -54,9 +55,13 @@ while read -r name sha url ref; do
     fi
 done < heads.lock
 
-read -r _ _ _ PQ_BRANCH < <(grep '^peachq ' heads.lock)
+read -r _ _ _ PQ_REF < <(grep '^peachq ' heads.lock)
 PQ="$PARENT/peachq"
-NEW=$(git -C "$PQ" rev-parse "origin/$PQ_BRANCH")
+if [[ "$PQ_REF" == tag:* ]]; then
+    NEW=$(git -C "$PQ" rev-parse "$(latest_tag "$PQ")^{commit}")
+else
+    NEW=$(git -C "$PQ" rev-parse "origin/$PQ_REF")
+fi
 TMP=$(mktemp -d /tmp/z-check.XXXXXX)
 git -C "$PQ" worktree add --detach "$TMP" "$NEW" --quiet
 trap 'git -C "$PQ" worktree remove --force "$TMP" 2>/dev/null' EXIT

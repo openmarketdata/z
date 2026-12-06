@@ -37,10 +37,15 @@ out=$(echo 'count til 5' | "$Z" -q 2>/dev/null | tail -1)
 [[ "$out" == 5 ]] && ok "count til 5 -> 5" || bad "count til 5 -> '$out'"
 
 echo "== banner =="
+# Expected: 'z <pq-tag>+<rf-tag>' straight from heads.lock.
+tagof() { local r="${1#tag:}"; echo "${r#v}"; }
+read -r _ _ _ PQ_REF < <(grep '^peachq ' heads.lock)
+read -r _ _ _ RF_REF < <(grep '^rayforce ' heads.lock)
+want="z $(tagof "$PQ_REF")+$(tagof "$RF_REF")"
 line=$(printf '\\\\\n' | script -qc "$Z" /dev/null 2>/dev/null | tr -d '\r' | grep -m1 '^z ' || true)
-[[ -n "$line" && "$line" != *peachq* ]] \
+[[ "$line" == "$want" ]] \
     && ok "banner: $line" \
-    || bad "no 'z <ver> <date>' banner line found"
+    || bad "banner '$line' (want '$want' — rebuild with the lock's Z_PQ_TAG/Z_RF_TAG)"
 
 echo "== heap aging (alloc 2GB, free, .Q.gc[] x5) =="
 QS=$(mktemp --suffix=.q)
