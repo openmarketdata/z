@@ -1,7 +1,7 @@
-From 9c3d7b9d74047897f496a50089f116daec8df939 Mon Sep 17 00:00:00 2001
+From 75a965ac3d5c50977b31e537290f72a745ba6872 Mon Sep 17 00:00:00 2001
 From: openmarketdata <openmarketdata@gmail.com>
 Date: Fri, 4 Dec 2026 14:11:02 -0500
-Subject: [PATCH 10/16] AGENTS.md: document RAY_FADV_DONTNEED
+Subject: [PATCH 10/17] AGENTS.md: document RAY_FADV_DONTNEED
 
 Generated with [Devin](https://devin.ai)
 
@@ -27,5 +27,5 @@ index ae0f6851..046b9801 100644
 +  cache; matters on WSL2 where the guest never feels reclaim pressure.
 +  Splayed-column reads (q_io_pread) are NOT covered — those want cache.
 -- 
-2.43.0
+2.56.1
 
