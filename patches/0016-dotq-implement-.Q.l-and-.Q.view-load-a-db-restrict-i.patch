@@ -1,0 +1,115 @@
+From 8fd6197145f55f32606e01c09d0a7a56ed95a2f2 Mon Sep 17 00:00:00 2001
+From: z-build <z@localhost>
+Date: Fri, 4 Dec 2026 21:24:28 -0500
+Subject: [PATCH 16/17] =?UTF-8?q?dotq:=20implement=20.Q.l=20and=20.Q.view?=
+ =?UTF-8?q?=20=E2=80=94=20load=20a=20db,=20restrict=20its=20partitions?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+kdb's .Q.l loads a database directory (or script/object file) as \l
+does; single-homes on q_sys_load via system"l ". string is atomic
+(char list -> list of 1-char strings) so only non-10h args are
+stringified.
+
+.Q.view follows kdb 4.1 q.k (2026.10.23): x selects partitions of
+.Q.PV (:: restores all; none matching is 'invalid partition filter),
+narrows .Q.pd/.Q.pv, rebinds the partition field to .Q.pv, recomputes
+.Q.pt and rebinds each table from the most recent partition in view,
+and clears .Q.pn. The mount's table discovery is factored into
+.Q.i.schemas so \l and .Q.view share it. .Q.i.absent (.Q.bv) now keys
+on partition directories instead of indices into .Q.pv, which .Q.view
+renumbers.
+
+Drops the not-built rows from help-builtins-gaps.tsv so the
+highlighter colours them.
+
+Co-Authored-By: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+---
+ qlib/help-builtins-gaps.tsv |  2 --
+ src/qlang/dotq.q            | 27 ++++++++++++++++++++++-----
+ 2 files changed, 22 insertions(+), 7 deletions(-)
+
+diff --git a/qlib/help-builtins-gaps.tsv b/qlib/help-builtins-gaps.tsv
+index 0753b17e..43602c82 100644
+--- a/qlib/help-builtins-gaps.tsv
++++ b/qlib/help-builtins-gaps.tsv
+@@ -10,7 +10,6 @@
+ .Q.Cf	unimplemented	out-of-scope
+ .Q.dsftg	unimplemented	out-of-scope
+ .Q.fk	unimplemented	not-built
+-.Q.l	unimplemented	not-built
+ .Q.li	unimplemented	not-built
+ .Q.lo	unimplemented	not-built
+ .Q.p1	unimplemented	not-built
+@@ -19,7 +18,6 @@
+ .Q.st	unimplemented	not-built
+ .Q.u	unimplemented	not-built
+ .Q.U	unimplemented	not-built
+-.Q.view	unimplemented	not-built
+ .Q.vt	unimplemented	not-built
+ .Q.Xf	unimplemented	out-of-scope
+ .h.ht	unimplemented	not-built
+diff --git a/src/qlang/dotq.q b/src/qlang/dotq.q
+index 4e61c964..fac4d591 100644
+--- a/src/qlang/dotq.q
++++ b/src/qlang/dotq.q
+@@ -98,6 +98,8 @@
+ .Q.V:{$[98h<>type x;flip x;0b~.Q.qp x;c!x c:cols x;flip x]};
+ 
+ / ---- General-purpose utils (ref/dotq.md) ----
++/ .Q.l: load a file or directory, as `\l` does — the verb form of the loader (help-builtins: "load a database directory as \l does").
++.Q.l:{system"l ",$[10h=type x;x;string x]};
+ .Q.dd:{` sv x,`$string y};
+ / .Q.addmonths: x(date) + y months; a day offset past the shorter target month spills forward.
+ .Q.addmonths:{[x;y] (`date$(`month$x)+y)+x-`date$`month$x};
+@@ -172,18 +174,33 @@
+   .Q.PD:.Q.pd:found`dirs;
+   .Q.P:$[segmented;segments;()];
+   .Q.D:$[segmented;found`values;()];
+-  latest:.Q.dd[last .Q.PD;last .Q.PV];
++  (.Q.pf,key s)!enlist[.Q.PV],value s:.Q.i.schemas[]};
++/ The tables of the most recent partition in play: sets .Q.pt, clears .Q.pn, answers each table!its .d columns.
++.Q.i.schemas:{[]
++  latest:.Q.dd[last .Q.pd;last .Q.pv];
+   dirs:key latest;
+   .Q.pt:(`symbol$()),dirs where .Q.i.tabled[latest;]each dirs;
+   .Q.pn:.Q.pt!count[.Q.pt]#enlist`long$();
+-  (.Q.pf,.Q.pt)!enlist[.Q.PV],{[dir;name]get .Q.par[dir;name;`.d]}[latest;]each .Q.pt};
++  .Q.pt!{[dir;name]get .Q.par[dir;name;`.d]}[latest;]each .Q.pt};
++/ .Q.view (ref/dotq.md): restrict queries to the partitions x of the database (:: or [] restores them all), as
++/ kdb's q.k does - .Q.pd/.Q.pv narrowed, the partition field rebound to .Q.pv, .Q.pt and the tables rebound from
++/ the most recent partition in the view, .Q.pn cleared. x matching no partition is 'invalid partition filter.
++.Q.view:{[x]
++  idx:$[x~(::);til count .Q.PV;where .Q.PV in x];
++  if[not count idx;'"invalid partition filter"];
++  .Q.pd:.Q.PD idx;
++  .Q.pv:.Q.PV idx;
++  .Q.pf set .Q.pv;
++  s:.Q.i.schemas[];
++  {[name;c]name set flip c!name}'[key s;value s];};
+ / The partition values as a table of the partition column: what a query's partition constraints are answered over.
+ .Q.i.values:{[] flip(1#.Q.pf)!enlist .Q.pv};
+ / Partition i of partitioned table `name: its columns c, mapped from that partition's directory with at most n rows
+ / read, or the empty schema .Q.bv recorded where the table is missing from it.
+ .Q.i.part:{[name;c;n;i]
+-  if[i in .Q.i.absent name;:c#.Q.vp name];
+-  .Q.c.part[.Q.par[.Q.pd i;.Q.pv i;name];c;n]};
++  dir:.Q.dd[.Q.pd i;.Q.pv i];
++  if[dir in .Q.i.absent name;:c#.Q.vp name];
++  .Q.c.part[.Q.dd[dir;name];c;n]};
+ / Partition i of `name with its partition column first: columns c (the field not among them), at most n rows.
+ .Q.i.dated:{[name;c;n;i]
+   t:.Q.i.part[name;c;n;i];
+@@ -239,7 +256,7 @@
+     t:0#.Q.c.part[dir;get .Q.dd[dir;`.d];0W];
+     flip(.Q.pf,cols t)!enlist[0#.Q.pv],value flip t}[$[from~(::);last;first];dirs;;];
+   .Q.vp:.Q.pt[gaps]!schema'[.Q.pt gaps;held gaps];
+-  .Q.i.absent:.Q.pt[gaps]!(til count dirs)except/:held gaps;};
++  .Q.i.absent:.Q.pt[gaps]!dirs(til count dirs)except/:held gaps;};
+ / ref/dotq.md:328-342: per partition, () or the partition it filled; a table a partition lacks is written there as
+ / an empty splay of the most recent partition holding it. A name already present, table or not, is never written.
+ .Q.chk:{[db]
+-- 
+2.56.1
+

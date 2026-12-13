@@ -1,7 +1,7 @@
-From d09e813a5e3b9bcac13765dcb5e0acb8432d1fd9 Mon Sep 17 00:00:00 2001
+From 9925f23819fdeca7fed8d7b06a769db9eae616cf Mon Sep 17 00:00:00 2001
 From: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 17:40:37 -0500
-Subject: [PATCH 15/16] brand: output binary is z; REPL banner drops peachq.org
+Subject: [PATCH 15/17] brand: output binary is z; REPL banner drops peachq.org
 
 Q_TARGET=z (make clean still removes legacy q.exe) and the tty banner
 prints 'z MAJOR.MINOR DATE' with no URL. Everything else (\l pq stdlib,
@@ -38,5 +38,5 @@ index 455d54b6..eca701ab 100644
          /* `\?` works in classic too (help is on the always-on bootstrap now), but
           * classic is the kdb-clean env and the qscript runner forces it for
 -- 
-2.43.0
+2.56.1
 

@@ -23,7 +23,7 @@ start there; this file holds the deep background it references.
   patch NUMBERS are not stable (`--empty=drop` renumbers), refer to
   patches by subject. Currently: memory release, rayforce sync waves,
   RAY_FADV_DONTNEED, aged/budgeted heap release, branding (`z` binary,
-  de-branded banner), .Q.l.
+  de-branded banner), .Q.l + .Q.view.
 - `sync.map` — generated (gen-syncmap.sh), never hand-edited. Per-src-file
   disposition vs the locked rayforce sha: adopted/merged (wave base =
   blob@locked-sha), blocked (upstream needs absent headers → revert

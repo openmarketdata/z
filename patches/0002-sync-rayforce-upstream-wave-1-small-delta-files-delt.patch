@@ -1,7 +1,7 @@
-From dc8b7564c396dec6ffd93b429c2a824cc9142480 Mon Sep 17 00:00:00 2001
+From 78ba4e58085cdcbaa5dba2d54b7d473d4c9c5a79 Mon Sep 17 00:00:00 2001
 From: openmarketdata <openmarketdata@gmail.com>
 Date: Fri, 4 Dec 2026 12:42:53 -0500
-Subject: [PATCH 02/16] =?UTF-8?q?sync:=20rayforce=20upstream=20wave=201=20?=
+Subject: [PATCH 02/17] =?UTF-8?q?sync:=20rayforce=20upstream=20wave=201=20?=
  =?UTF-8?q?=E2=80=94=20small-delta=20files=20(delta<=3D60)?=
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -1731,5 +1731,5 @@ index e334e332..ec86d2bb 100644
 +
  #endif /* RAY_SYM_H */
 -- 
-2.43.0
+2.56.1
 
